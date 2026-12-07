@@ -1,0 +1,47 @@
+# Super Mario Sunshine (`010049900F546002`)
+
+<!-- PEANUTS: provisional Android profile of program 2 of Super Mario 3D All-Stars. -->
+
+Program 2 of Super Mario 3D All-Stars (`010049900F546000`), update 1.1.4 (v393216). NERD's Hagi layer: the GameCube's PowerPC code is statically recompiled to arm64 in an LZ4-packed NRO (`data/gekko/MarioSunshine/nx/MarioSunshine.nrolz`, loaded through `nn::ro`), and `main` imports Vulkan directly (96 functions).
+
+Update 1.1.4 is Nintendo's third Switch 2 compatibility patch (October 2025); it is a backwards-compatibility update, not a Switch 2 Edition: the modules are still SDK 9.5.1 and the renderer is still the same Hagi on NintendoSDK Vulkan.
+
+**Status: runs on Android (AYN Thor, Turnip).** The title screen and the file select render at 30 fps, the intro movie decodes and plays, and audio runs. The remaining picture defect and the pause menu are under [Android bring-up](#android-bring-up).
+
+What the survey reports (`010049900F546002_survey/survey.md`):
+
+- SDK 9.5.1, components `NintendoSDK_Vulkan-9_5_1`, `NintendoSDK_OpenGL-9_5_1`, `NintendoSDK_movie-9_5_1`.
+- Modules `main rtld sdk subsdk0 subsdk1 subsdk2`; `subsdk0` is the movie SDK, `subsdk1` OpenGL and `subsdk2` Vulkan. The profile loads `main subsdk0 sdk`; `main` takes nothing from the other two that the host does not supply.
+- RomFS 62 files, 1.24 GB: `data/video_replace` (20 movies), `data/lazy_texture_replace` (28 PNGs), `MarioSunshine/Super_Mario_Sunshine_Stardust-trimmed.gcm`, `data/gekko/MarioSunshine/nx/MarioSunshine.nrolz`, 1 `.nrr`.
+- `main.npdm` program ID `010049900F546002`, 8 MB of system resource (virtual address memory).
+
+## What it needs
+
+| Setting | Where | Why |
+|---|---|---|
+| `guest_vulkan b21e3733e11d6fcf1a8d57ce51bef4a5` | [`game.tsv`](game.tsv) | the guest's own Vulkan goes to the phone's loader and driver; no NVN shader library |
+| `modules main subsdk0 sdk` | [`game.tsv`](game.tsv) | `subsdk1` / `subsdk2` are the OpenGL and Vulkan SDK modules the host replaces |
+| 6 GB layout: `mem_reserve 0x180000000`, `mem_alias 0x110000000`, `mem_stack 0x10000000`, `app_pool 0x50000000`, `sys_resource 0x800000` | `game.tsv` | Hagi's 4 GB + 2 MB GameCube region and 64 MB coroutine stacks fit a 4.25 GB alias region |
+| `patches.py` cut at `main+0x151214` and `main+0x151398` | [`patches.py`](patches.py) | Hagi's coroutine stack region 1 GB → 64 MB, so both regions fit the alias region |
+| `launch_param lang8 f32:0.5 f32:1` | `game.tsv` | the 16 bytes the launcher passes to Sunshine; a direct run gets the same |
+| `op_mode handheld` | `game.tsv` | Hagi maps the Wii pointer to the touch screen in handheld mode |
+
+## Android bring-up
+
+- **Runs:** `nnMain` reaches the RomFS, loads the `.nrolz` through `nn::ro`, initializes Hagi, creates its Vulkan instance and device, and presents through the guest Vulkan proxy (`dm/gfx/vk_android/vka_guest.c`). The title screen and the file select are at 30 fps; the intro movie (H.264) and audio play.
+- **Surface:** Hagi is a console-first Vulkan client. It validates its swapchain against the surface it queried before the Android window exists, and it asks for `preTransform` `INHERIT`. The guest answers therefore come from the VI layer's contract, not the driver's ([the VI layer's contract](../../../docs/reference/rendering.md#the-surface-contract-is-the-vi-layer-not-the-drivers-guest-vulkan)).
+- **Swapchain:** Android gives 4 images where Sunshine asks for 2; the guest keeps its 2 proxy images and the host presents the Android image each acquire took ([more Android images than the guest asked for](../../../docs/reference/rendering.md#more-android-images-than-the-guest-asked-for-guest-vulkan)). The real swapchain is the window's (1920x1080), and the present blit scales the guest's 1280x720 into it ([the Android swapchain is the window's](../../../docs/reference/rendering.md#the-android-swapchain-is-the-windows-and-the-present-copy-scales-guest-vulkan)).
+- **Pause menu:** the launcher's pause page is an `nn::web` offline page, started hidden at boot and shown when the player suspends. The host answers it with `hle_web.c`'s stand-in (no Android web view yet), so the page closes at once instead of showing; the game itself keeps running.
+- **Open:** large flat grey/blue triangles cover parts of the sky in the title screen and the file select. They are not from the swapchain (one stable Android swapchain, 30 fps, no red lines); the shader or texture path of that background is still to be found.
+- **Input:** not yet checked on the phone. The title screen did not take an injected Android key event; the connected controller path has not been tested past the title screen.
+
+## Found on this game
+
+- [The surface contract is the VI layer, not the driver's](../../../docs/reference/rendering.md#the-surface-contract-is-the-vi-layer-not-the-drivers-guest-vulkan).
+- [More Android images than the guest asked for](../../../docs/reference/rendering.md#more-android-images-than-the-guest-asked-for-guest-vulkan).
+- [The Android swapchain is the window's, and the present copy scales](../../../docs/reference/rendering.md#the-android-swapchain-is-the-windows-and-the-present-copy-scales-guest-vulkan).
+- [Loading NROs with `ro::LoadModule`](../../../docs/reference/services.md#loading-nros-with-roloadmodule) (`.nrolz`).
+
+## Packing
+
+The pack is built from the game's own dump with `scripts/pack_android.py --program 2` (the program 2 tree under `updates/<version>/`, beside the launcher's), and it carries no shader library: the guest's own Vulkan goes to the phone's driver. Packing it into one app with the launcher (`programs` in `010049900F546000`) comes with the launch handoff.
