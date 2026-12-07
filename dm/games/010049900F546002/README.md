@@ -6,7 +6,7 @@ Program 2 of Super Mario 3D All-Stars (`010049900F546000`), update 1.1.4 (v39321
 
 Update 1.1.4 is Nintendo's third Switch 2 compatibility patch (October 2025); it is a backwards-compatibility update, not a Switch 2 Edition: the modules are still SDK 9.5.1 and the renderer is still the same Hagi on NintendoSDK Vulkan.
 
-**Status: runs on Android (AYN Thor, Turnip).** The title screen and the file select render at 30 fps, the intro movie decodes and plays, and audio runs. The remaining picture defect and the pause menu are under [Android bring-up](#android-bring-up).
+**Status: runs on Android (AYN Thor, Turnip).** The title screen, the file select and the first level render at 30 fps, the intro movie decodes and plays, and audio runs. The pause menu remains under [Android bring-up](#android-bring-up).
 
 What the survey reports (`010049900F546002_survey/survey.md`):
 
@@ -28,18 +28,22 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 
 ## Android bring-up
 
-- **Runs:** `nnMain` reaches the RomFS, loads the `.nrolz` through `nn::ro`, initializes Hagi, creates its Vulkan instance and device, and presents through the guest Vulkan proxy (`dm/gfx/vk_android/vka_guest.c`). The title screen and the file select are at 30 fps; the intro movie (H.264) and audio play.
+- **Runs:** `nnMain` reaches the RomFS, loads the `.nrolz` through `nn::ro`, initializes Hagi, creates its Vulkan instance and device, and presents through the guest Vulkan proxy (`dm/gfx/vk_android/vka_guest.c`). The title screen, the file select and the first level are at 30 fps; the intro movie (H.264) and audio play.
+- **Skinning:** Hagi's models take their matrices from a uniform buffer descriptor array at a per-vertex index, which the shaders did not mark `NonUniform`; part of the seagulls and of Mario drew as giant flat triangles ([a descriptor array read at a per-vertex index without NonUniform](../../../docs/reference/rendering.md#a-descriptor-array-read-at-a-per-vertex-index-without-nonuniform-guest-vulkan)). The host marks the guest's uniform and storage buffer descriptor-array reads and enables the device's non-uniform indexing.
+- **Layouts:** Hagi's modules put `ArrayStride` on a struct member and give `MatrixStride` no orientation, both illegal in Vulkan. NVIDIA reads them anyway; Turnip took the scene's matrices with the wrong stride, so the sky and the distant scenery drew as a magnified copy of another part of the level. The host normalizes the modules in `vkCreateShaderModule` ([an illegal Hagi layout decoration](../../../docs/reference/rendering.md#an-illegal-hagi-layout-decoration-arraystride-on-a-member-matrixstride-without-an-orientation-guest-vulkan)).
 - **Surface:** Hagi is a console-first Vulkan client. It validates its swapchain against the surface it queried before the Android window exists, and it asks for `preTransform` `INHERIT`. The guest answers therefore come from the VI layer's contract, not the driver's ([the VI layer's contract](../../../docs/reference/rendering.md#the-surface-contract-is-the-vi-layer-not-the-drivers-guest-vulkan)).
 - **Swapchain:** Android gives 4 images where Sunshine asks for 2; the guest keeps its 2 proxy images and the host presents the Android image each acquire took ([more Android images than the guest asked for](../../../docs/reference/rendering.md#more-android-images-than-the-guest-asked-for-guest-vulkan)). The real swapchain is the window's (1920x1080), and the present blit scales the guest's 1280x720 into it ([the Android swapchain is the window's](../../../docs/reference/rendering.md#the-android-swapchain-is-the-windows-and-the-present-copy-scales-guest-vulkan)).
 - **Pause menu:** the launcher's pause page is an `nn::web` offline page, started hidden at boot and shown when the player suspends. The host answers it with `hle_web.c`'s stand-in (no Android web view yet), so the page closes at once instead of showing; the game itself keeps running.
-- **Open:** large flat grey/blue triangles cover parts of the sky in the title screen and the file select. They are not from the swapchain (one stable Android swapchain, 30 fps, no red lines); the shader or texture path of that background is still to be found.
-- **Input:** not yet checked on the phone. The title screen did not take an injected Android key event; the connected controller path has not been tested past the title screen.
+- **Input:** works with Android key events (`input keyevent 96` is A) and the connected controller; the file select and the first level are reachable.
+- **Open:** the pause menu page, and a run on the system driver (Adreno draws nothing: it lacks the placed memory maps).
 
 ## Found on this game
 
 - [The surface contract is the VI layer, not the driver's](../../../docs/reference/rendering.md#the-surface-contract-is-the-vi-layer-not-the-drivers-guest-vulkan).
 - [More Android images than the guest asked for](../../../docs/reference/rendering.md#more-android-images-than-the-guest-asked-for-guest-vulkan).
 - [The Android swapchain is the window's, and the present copy scales](../../../docs/reference/rendering.md#the-android-swapchain-is-the-windows-and-the-present-copy-scales-guest-vulkan).
+- [A descriptor array read at a per-vertex index without NonUniform](../../../docs/reference/rendering.md#a-descriptor-array-read-at-a-per-vertex-index-without-nonuniform-guest-vulkan).
+- [An illegal Hagi layout decoration](../../../docs/reference/rendering.md#an-illegal-hagi-layout-decoration-arraystride-on-a-member-matrixstride-without-an-orientation-guest-vulkan).
 - [Loading NROs with `ro::LoadModule`](../../../docs/reference/services.md#loading-nros-with-roloadmodule) (`.nrolz`).
 
 ## Packing
