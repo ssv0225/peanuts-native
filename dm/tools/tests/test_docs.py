@@ -131,6 +131,7 @@ class GameNotes(unittest.TestCase):
         self.assertTrue(profiles)
         for g in profiles:
             self.assertTrue((games / g / 'README.md').is_file(), f'dm/games/{g} has no README.md (its game note)')
+            if re.search(r'^program_of\t', (games / g / 'game.tsv').read_text(), re.M): continue   # a program of an application, not a game of the library: the application's row covers it
             self.assertIn((g, g), rows, f'dm/games/{g} has no row in the games table of dm/games/README.md')
         for g, _ in rows:
             if dropped.dropped_title(g): continue   # PEANUTS: upstream's table keeps its Switch 2 rows; Peanuts does not carry those profiles

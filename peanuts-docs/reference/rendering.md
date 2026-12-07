@@ -1404,6 +1404,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:**
   - [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md): TOTK wraps nearly every `ClearColor` / `ClearDepthStencil` this way; each clear is followed by `ReportCounter(TIMESTAMP_TOP, rec)`, the CPU sets `rec` to 1 when a target needs a clear, and `rec + 16` is never written, so after one clear the two are equal and later conditional clears of that target are skipped. The first tile-lighting round, the half-resolution scene depth the light volumes test against (back faces `GREATER` against a buffer just cleared to 1.0 can never pass) and the light accumulation were all cleared before the composite read them.
   - [Mario vs. Donkey Kong](../../dm/games/0100B99019412000/README.md) (it skips clears under render conditions, as Tears of the Kingdom and Animal Crossing: New Horizons do).
+  - [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md): the collection launcher's menu wraps its clears in a render condition; without the key the screen stays black at 60 fps while every UI draw runs (2026-12-07, update 1.1.4 on the Thor).
   - Drawn unconditionally with no `render_cond`, nothing looked wrong in [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md) (no screen played looked wrong) or [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md) (nothing seen).
   - [Portal 2](../../dm/games/0100ABD01785C000/README.md) has `render_cond off`: NVIDIA's occlusion culling in its D3D9 layer (`IDirect3DDevice9::SetOcclusionShape`, `materialsystem.nro+0xc1130`) puts a mesh under `SetRenderEnableConditional(RENDER_IF_NOT_EQUAL, pair)` when its shape has a query, else `SetRenderEnable(true)`, so drawing everything only costs GPU time. With the key on, those conditions read 0 / 0 at replay (no report in the submission writes the pairs; memory later held `0xffff` / 0) and visible furniture vanished. **Open:** who writes those pairs and when.
 
@@ -1585,11 +1586,26 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades; Super Mario Galax
 <!-- PEANUTS: the guest Vulkan pass-through (dm/gfx/vk_android/vka_guest.c), first run with Hades on Turnip -->
 A game that renders with Vulkan (a profile's `guest_vulkan` or `guest_spirv` row) calls the phone's own Vulkan loader and driver through `vka_guest.c`; the host wraps only the window, the swapchain, the calls that reach the driver's compiler, and the few calls below. Each entry was found on [Hades](../../dm/games/0100535012974000/README.md) on an AYN Thor with Turnip.
 
-### A fourth swapchain image on Android (guest Vulkan)
+### More Android images than the guest asked for (guest Vulkan)
 
-- **Symptom:** `CRASH` in `libvulkan_freedreno.so` `vkResetCommandPool` after the first three presents; the pool handle is a command buffer, or garbage.
-- **Cause:** the game indexes its per-frame arrays (command pools, command buffers) with the acquired image index and has as many entries as the `minImageCount` it asked for. The Switch gives exactly that many images; Android's swapchain adds the compositor's buffers (4 images for 3), so image 3 read past the arrays.
-- **Fix:** the swapchain is made again with a lower `minImageCount` until it has as many images as the game asked for (`guest swapchain: 3 images for minImageCount 2 (game asked 3)`).
+- **Symptom:** `CRASH` in `libvulkan_freedreno.so` `vkResetCommandPool` after the first presents; the pool handle is a command buffer, or garbage. Later, when the count was forced to match, the Android swapchain came back `VK_ERROR_OUT_OF_DATE_KHR` on every acquire.
+- **Cause:** the game indexes its per-frame arrays (command pools, command buffers) with the acquired image index and has as many entries as the `minImageCount` it asked for. Android's swapchain adds the compositor's buffers and has its own minimum (4 images for 3 asked, minimum 3 on the Thor), so the counts do not match and indexing by the guest's image alone reads past the arrays.
+- **Fix:** the guest keeps its own count (its images are plain proxy images), and the present remembers which Android image each `vkAcquireNextImageKHR` took, then presents that one (`real_of` in `GSwap`). The Android swapchain is made at the surface's own minimum (`guest swapchain: 4 Android images for minImageCount 3 (game asked 2)`), never below it.
+- **Found on:** [Hades](../../dm/games/0100535012974000/README.md), [Super Mario Sunshine](../../dm/games/010049900F546002/README.md).
+
+### The surface contract is the VI layer, not the driver's (guest Vulkan)
+
+- **Symptom:** a console-first Vulkan game stops in its renderer init before `vkCreateSwapchainKHR`; its own message is vague (Hagi prints "Unable to initialize resource manager for root dir" for every init step), and the log stops right after `vkCreateViSurfaceNN`. When the window is not up yet, `vkGetPhysicalDeviceSurfaceSupportKHR` returns `VK_ERROR_SURFACE_LOST_KHR`.
+- **Cause:** the game asks the surface what it supports, builds its format and present-mode lists from the answer, then rejects its own swapchain when they do not match. On the console `VK_LAYER_NN_vi_swapchain` answers those queries; the host drops that layer (it does the VI WSI itself) and forwarded the Android driver's answers instead. Those differ, and are unavailable before the Android window exists, which is when a game asks at boot.
+- **Fix:** the guest's `vkGetPhysicalDeviceSurfaceSupportKHR`, `...CapabilitiesKHR`, `...FormatsKHR` and `...PresentModesKHR` answer the VI layer's contract, independent of the window: image count 2..8, the VI layer's extent, `IDENTITY | INHERIT` transforms (Super Mario Galaxy asserts without `INHERIT`), opaque and inherit alpha, colour attachment / transfer / sampled use, a fixed format list that starts with `R8G8B8A8_UNORM`, and `FIFO` only. The real Android swapchain stays behind the proxy.
+- **Found on:** [Super Mario Sunshine](../../dm/games/010049900F546002/README.md), [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
+
+### The Android swapchain is the window's, and the present copy scales (guest Vulkan)
+
+- **Symptom:** the Android swapchain is made again about every other frame (`acquire` returns `VK_ERROR_OUT_OF_DATE_KHR`), and a guest that asks for 1280x720 on a 1920x1080 window never settles.
+- **Cause:** two things. The real swapchain was created from the guest's create info (its smaller extent and its `INHERIT` transform), while the Android window is 1920x1080 and reports `ROTATE_90`; and the VI crop was applied with `NATIVE_WINDOW_SET_CROP`, which invalidates the swapchain it is set on.
+- **Fix:** the real swapchain is created at `caps.currentExtent` with `IDENTITY` (as the NVN present does in `vka_present.c swap_create`), and the present's `vkCmdBlitImage` scales the guest image (its VI crop as the source rectangle) into the window. `NATIVE_WINDOW_SET_CROP` is no longer used for a guest Vulkan swapchain.
+- **Found on:** [Super Mario Sunshine](../../dm/games/010049900F546002/README.md).
 
 ### At least four images on Android 15 and later (guest Vulkan)
 
