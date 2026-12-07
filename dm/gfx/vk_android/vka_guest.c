@@ -46,9 +46,12 @@ GUEST_BIGSTACK(fp_vkCreateGraphicsPipelines)
     GUEST_BIGSTACK(fp_##f)
 GUEST_FP(FP_WRAP)
 #undef FP_WRAP
-// The descriptor-array patch (vka_spv_nu_buffers) can only be used when the device enables the two non-uniform list indexing features.
+// The descriptor-array patch (vka_spv_nu_buffers) can only be used when the device enables the two non-uniform list indexing features. Those need Vulkan 1.2,
+// or VK_EXT_descriptor_indexing enabled on the device (the guest enables it itself in the latter case); the query needs Vulkan 1.1 or VK_KHR_get_physical_device_properties2.
 static int guest_nu_on(void) { static int v = -1; if (v < 0) { const char *s = getenv("DM_VK_GUEST_NU"); v = !(s && !atoi(s)); } return v; }
 static int guest_nu_ok;
+static uint32_t guest_api = VK_API_VERSION_1_0;   // the API version the guest created its instance with
+static int guest_have_gpd2;                      // vkGetPhysicalDeviceFeatures2 (or its KHR form) can be used with that instance
 // Hagi's modules carry two illegal layout decorations: an ArrayStride on a struct member (it belongs on the member's array type) and a MatrixStride
 // with no RowMajor / ColMajor. NVIDIA tolerates both; Turnip does not lay the same constants out, and Sunshine drew a magnified copy of another part
 // of the world as its background until the modules were normalized (vka_spv_layout). DM_VK_GUEST_LAYOUT=0 leaves them as the game made them; =row
@@ -100,14 +103,18 @@ static PFN_vkCreateDevice fpreal_vkCreateDevice;
 static VkPhysicalDevice last_physical; static VkDevice last_device;
 static VkResult fp_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) __attribute__((used));
 static VkResult fp_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
-    // The patch above needs two descriptor-indexing features enabled on the guest's device. Add them in whatever representation the guest already
-    // used (VkPhysicalDeviceDescriptorIndexingFeatures, or Vulkan12Features, never both), and only add the structure when it used neither.
+    // The patch above needs two descriptor-indexing features enabled on the guest's device. They are core in Vulkan 1.2; before that the device must enable
+    // VK_EXT_descriptor_indexing, and only the guest can decide to. Add them only where the spec allows it, in the representation the guest already uses,
+    // and never write through the guest's own structures (they are const, and may be in read-only memory): a host copy is added when the chain has neither.
     VkPhysicalDeviceDescriptorIndexingFeatures sup, di; VkDeviceCreateInfo ci2; const VkDeviceCreateInfo *use = ci;
-    VkBool32 *flip1 = NULL, *flip2 = NULL, o1 = 0, o2 = 0;
+    static const char *DI = "VK_EXT_descriptor_indexing";
+    int core = guest_api >= VK_API_VERSION_1_2, ext = 0;
     memset(&sup, 0, sizeof sup); sup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
-    if (guest_nu_on() && ci) {
+    if (ci) for (uint32_t i = 0; i < ci->enabledExtensionCount; ++i) if (ci->ppEnabledExtensionNames[i] && !strcmp(ci->ppEnabledExtensionNames[i], DI)) ext = 1;
+    if (guest_nu_on() && ci && (core || ext) && guest_have_gpd2) {
         static PFN_vkGetPhysicalDeviceFeatures2 gf2;
         if (!gf2) gf2 = (PFN_vkGetPhysicalDeviceFeatures2)dlsym(loader, "vkGetPhysicalDeviceFeatures2");
+        if (!gf2) gf2 = (PFN_vkGetPhysicalDeviceFeatures2)dlsym(loader, "vkGetPhysicalDeviceFeatures2KHR");
         if (gf2) {
             VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sup};
             gf2(p, &f2);
@@ -120,12 +127,14 @@ static VkResult fp_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *
                 else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) g12 = (void *)s;
             }
             if (gdi || g12) {
-                // Flip the two bits in the guest's own structure for the call and put them back: the chain already has the right shape, and a
-                // duplicate of a structure type would be invalid.
-                VkBool32 *a1 = gdi ? &gdi->shaderUniformBufferArrayNonUniformIndexing : &g12->shaderUniformBufferArrayNonUniformIndexing;
-                VkBool32 *a2 = gdi ? &gdi->shaderStorageBufferArrayNonUniformIndexing : &g12->shaderStorageBufferArrayNonUniformIndexing;
-                o1 = *a1; o2 = *a2; *a1 = VK_TRUE; *a2 = VK_TRUE;
-                flip1 = a1; flip2 = a2;
+                // The chain already has the one legal representation. If the guest did not ask for both features, the shaders it made are not written for
+                // them and the patch stays off: the guest's structure is not modified.
+                VkBool32 have = gdi ? (gdi->shaderUniformBufferArrayNonUniformIndexing && gdi->shaderStorageBufferArrayNonUniformIndexing)
+                                    : (g12->shaderUniformBufferArrayNonUniformIndexing && g12->shaderStorageBufferArrayNonUniformIndexing);
+                if (!have) {
+                    guest_nu_ok = 0;
+                    VLOG("guest vkCreateDevice: the guest's own descriptor-indexing structure does not ask for the non-uniform array indexing; no NonUniform patch");
+                }
             } else {
                 memset(&di, 0, sizeof di); di.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
                 di.shaderUniformBufferArrayNonUniformIndexing = VK_TRUE;
@@ -134,9 +143,11 @@ static VkResult fp_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *
                 ci2 = *ci; ci2.pNext = &di; use = &ci2;
             }
         }
+    } else if (guest_nu_on() && ci) {
+        VLOG("guest vkCreateDevice: descriptor indexing needs Vulkan 1.2 or %s on the device%s; no NonUniform patch",
+             DI, guest_have_gpd2 ? "" : ", and the instance has no features query");
     }
     FP_IN; VkResult r = fpreal_vkCreateDevice(p, use, NULL, out); FP_OUT;
-    if (flip1) { *flip1 = o1; *flip2 = o2; }
     VLOG("guest vkCreateDevice: %d (%u queue families, %u extensions)", r, ci ? ci->queueCreateInfoCount : 0, ci ? ci->enabledExtensionCount : 0);
     if (r == VK_SUCCESS) { last_physical = p; last_device = *out; }
     return r;
@@ -214,7 +225,11 @@ static VkResult create(const VkInstanceCreateInfo *in, const VkAllocationCallbac
     FP_IN; VkResult r = create_instance(&ci, NULL, instance); FP_OUT;
     if (ln != layers) free(ln);
     if (names != local) free(names);
-    VLOG("guest vkCreateInstance: %d", r);
+    guest_api = in->pApplicationInfo && in->pApplicationInfo->apiVersion ? in->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+    guest_have_gpd2 = guest_api >= VK_API_VERSION_1_1;
+    for (uint32_t i = 0; i < in->enabledExtensionCount; ++i)
+        if (in->ppEnabledExtensionNames[i] && !strcmp(in->ppEnabledExtensionNames[i], "VK_KHR_get_physical_device_properties2")) guest_have_gpd2 = 1;
+    VLOG("guest vkCreateInstance: %d (API %u.%u)", r, VK_API_VERSION_MAJOR(guest_api), VK_API_VERSION_MINOR(guest_api));
     return r;
 }
 

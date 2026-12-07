@@ -2180,32 +2180,52 @@ fail:
 // (ColMajor, the GLSL default; row_major = 1 for RowMajor). NULL with err empty when nothing was wrong.
 uint32_t *vka_spv_layout(const uint32_t *w, size_t nw, int row_major, size_t *out_nw, char *err, size_t errn) {
     vec_t o = {0};
-    uint32_t bound;
-    unsigned char *isarr = NULL, *has_stride = NULL, *mn = NULL, *mstride = NULL, *orient = NULL;
-    uint32_t *mtype = NULL;
+    uint32_t bound, maxm = 0, mw = 1;
+    unsigned char *isarr = NULL, *has_stride = NULL;
+    uint32_t *mn = NULL, *mstride = NULL, *orient = NULL, *mtype = NULL;
     int ok = 1, changed = 0;
     if (err && errn) err[0] = 0;
     if (nw < 5 || w[0] != 0x07230203u) { snprintf(err, errn, "not SPIR-V"); return NULL; }
     bound = w[3];
     if (!bound || bound > (1u << 22)) { snprintf(err, errn, "bad id bound"); return NULL; }
-    isarr = calloc(bound, 1); has_stride = calloc(bound, 1); mn = calloc(bound, 1);
-    mstride = calloc((size_t)bound * 32, 1); orient = calloc((size_t)bound * 32, 1);
-    mtype = calloc((size_t)bound * 32, 4);
-    if (!isarr || !has_stride || !mn || !mstride || !orient || !mtype) { snprintf(err, errn, "out of memory"); goto fail; }
-    for (size_t i = 5; i < nw; ) {
+    for (size_t i = 5; i < nw; ) {   // instructions first: the widest struct, and the forms this pass does not rewrite
         size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
-        if (!cnt || i + cnt > nw) { snprintf(err, errn, "truncated"); goto fail; }
-        if (op == 28 || op == 29) { if (w[i + 1] < bound) isarr[w[i + 1]] = 1; }
-        else if (op == 30 && cnt >= 3) {
+        if (!cnt || i + cnt > nw) { snprintf(err, errn, "truncated"); return NULL; }
+        if (op == 30) {
+            if (cnt < 2) { snprintf(err, errn, "truncated OpTypeStruct"); return NULL; }
+            if (cnt - 2 > maxm) maxm = cnt - 2;
+        } else if (op == 73 || op == 74 || op == 75) {
+            snprintf(err, errn, "decorations applied through a group (OpDecorationGroup): left as written");
+            return NULL;
+        } else if ((op == 28 && cnt < 4) || (op == 29 && cnt < 3) || (op == 71 && cnt < 3) || (op == 72 && cnt < 4)) {
+            snprintf(err, errn, "truncated instruction %u", op);
+            return NULL;
+        }
+        i += cnt;
+    }
+    mw = maxm + 1;
+    if ((size_t)bound * mw > (64u << 20)) { snprintf(err, errn, "too many structure members"); return NULL; }
+    isarr = calloc(bound, 1); has_stride = calloc(bound, 1);
+    mn = calloc(bound, 4); mtype = calloc((size_t)bound * mw, 4);
+    mstride = calloc((size_t)bound * mw, 4); orient = calloc((size_t)bound * mw, 4);
+    if (!isarr || !has_stride || !mn || !mtype || !mstride || !orient) { snprintf(err, errn, "out of memory"); goto fail; }
+    for (size_t i = 5; i < nw; ) {   // types first: a member decoration comes before the struct it decorates
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if ((op == 28 || op == 29) && cnt >= 3) { if (w[i + 1] < bound) isarr[w[i + 1]] = 1; }
+        else if (op == 30 && cnt >= 2) {
             uint32_t id = w[i + 1];
-            if (id < bound) { uint32_t n = (uint32_t)(cnt - 2); if (n > 32) n = 32; mn[id] = (unsigned char)n; for (uint32_t k = 0; k < n; k++) mtype[(size_t)id * 32 + k] = w[i + 2 + k]; }
+            if (id < bound) { uint32_t n = (uint32_t)(cnt - 2); mn[id] = n; for (uint32_t k = 0; k < n; k++) mtype[(size_t)id * mw + k] = w[i + 2 + k]; }
         } else if (op == 71 && cnt >= 3 && w[i + 2] == 6) { if (w[i + 1] < bound) has_stride[w[i + 1]] = 1; }
-        else if (op == 72 && cnt >= 4) {
+        i += cnt;
+    }
+    for (size_t i = 5; i < nw; ) {   // then what each struct member already has
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if (op == 72 && cnt >= 4) {
             uint32_t id = w[i + 1], m = w[i + 2], dec = w[i + 3];
-            if (id < bound && m < 32) {
-                if (dec == 7) mstride[(size_t)id * 32 + m] = 1;
-                else if (dec == 4) orient[(size_t)id * 32 + m] = 1;
-                else if (dec == 5) orient[(size_t)id * 32 + m] = 2;
+            if (id < bound && m < mn[id]) {
+                if (dec == 7) mstride[(size_t)id * mw + m] = 1;
+                else if (dec == 4) orient[(size_t)id * mw + m] = 1;
+                else if (dec == 5) orient[(size_t)id * mw + m] = 2;
             }
         }
         i += cnt;
@@ -2223,22 +2243,28 @@ uint32_t *vka_spv_layout(const uint32_t *w, size_t nw, int row_major, size_t *ou
         if (i == dec_end) {
             for (size_t k = 5; k < nw && ok; ) {   // the ArrayStride that was on a member, on its array type
                 size_t c2 = w[k] >> 16; uint32_t o2 = w[k] & 0xffffu;
+                if (!c2) break;
                 if (o2 == 72 && c2 >= 5 && w[k + 3] == 6) {
                     uint32_t id = w[k + 1], m = w[k + 2], s = w[k + 4];
                     if (id < bound && m < mn[id]) {
-                        uint32_t t = mtype[(size_t)id * 32 + m];
-                        if (t < bound && isarr[t] && !has_stride[t]) { uint32_t x[4] = {4u << 16 | 71u, t, 6u, s}; ok = ok && put_n(&o, x, 4); has_stride[t] = 1; }
+                        uint32_t t = mtype[(size_t)id * mw + m];
+                        if (t < bound && isarr[t] && !has_stride[t]) {
+                            uint32_t x[4] = {4u << 16 | 71u, t, 6u, s};
+                            ok = ok && put_n(&o, x, 4); has_stride[t] = 1;
+                        }
                     }
                 }
                 k += c2;
             }
             for (size_t k = 5; k < nw && ok; ) {   // the orientation a MatrixStride lacks
                 size_t c2 = w[k] >> 16; uint32_t o2 = w[k] & 0xffffu;
+                if (!c2) break;
                 if (o2 == 72 && c2 >= 4 && w[k + 3] == 7) {
                     uint32_t id = w[k + 1], m = w[k + 2];
-                    if (id < bound && m < 32 && !orient[(size_t)id * 32 + m]) {
-                        uint32_t x[4] = {4u << 16 | 72u, id, m, row_major ? 4u : 5u}; ok = ok && put_n(&o, x, 4);
-                        orient[(size_t)id * 32 + m] = row_major ? 1 : 2; changed = 1;
+                    if (id < bound && m < mn[id] && !orient[(size_t)id * mw + m]) {
+                        uint32_t x[4] = {4u << 16 | 72u, id, m, row_major ? 4u : 5u};
+                        ok = ok && put_n(&o, x, 4);
+                        orient[(size_t)id * mw + m] = row_major ? 1 : 2; changed = 1;
                     }
                 }
                 k += c2;
@@ -2251,13 +2277,13 @@ uint32_t *vka_spv_layout(const uint32_t *w, size_t nw, int row_major, size_t *ou
     if (!ok) { snprintf(err, errn, "out of memory"); goto fail; }
     if (!changed) goto none;
     *out_nw = o.n;
-    free(isarr); free(has_stride); free(mn); free(mstride); free(orient); free(mtype);
+    free(isarr); free(has_stride); free(mn); free(mtype); free(mstride); free(orient);
     return o.w;
 none:
-    free(isarr); free(has_stride); free(mn); free(mstride); free(orient); free(mtype); free(o.w);
+    free(isarr); free(has_stride); free(mn); free(mtype); free(mstride); free(orient); free(o.w);
     return NULL;
 fail:
-    free(isarr); free(has_stride); free(mn); free(mstride); free(orient); free(mtype); free(o.w);
+    free(isarr); free(has_stride); free(mn); free(mtype); free(mstride); free(orient); free(o.w);
     return NULL;
 }
 // PEANUTS end
