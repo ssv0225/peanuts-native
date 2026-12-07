@@ -120,6 +120,8 @@ DM_GUEST_VULKAN	internal	Graphics			text			game						Launcher verifies the embed
 DM_HITCH_DUMP	developer	Diagnostics			text			both						
 DM_HLECOUNT	developer	Diagnostics			text			both						
 DM_HLECOUNT_AT	developer	Diagnostics			text			both						
+DM_HTML	developer	Diagnostics			text			both						
+DM_ICON	developer	Diagnostics			text			both						
 DM_IMPORTS	developer	Diagnostics			text			both						
 DM_IN_PROCESS	internal	Packing			text			both						Set by the packer for a tool it runs in process [PEANUTS]
 DM_KBD	developer	Game			text			both						
@@ -426,6 +428,8 @@ DM_VK_GS_CLAIM	developer	Graphics			text			both
 DM_VK_GS_FILL	developer	Graphics			text		1 with Qualcomm's driver, 0 with others	both						
 DM_VK_GS_SPV	internal	Diagnostics			text			both						test harness
 DM_VK_GUEST_FPCR	developer	Diagnostics			text			both						
+DM_VK_GUEST_LAYOUT	developer	Graphics			text			both						
+DM_VK_GUEST_NU	developer	Graphics			text			both						
 DM_VK_GW_SORT_KEEP	developer	Graphics			text			both						
 DM_VK_HANG_EXIT	developer	Graphics			text			both						
 DM_VK_HANG_S	developer	Graphics			text			both						
