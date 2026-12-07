@@ -114,3 +114,12 @@ static inline int vka_spv_addr64_wanted(int sw, int has_int64) { return sw < 0 ?
 uint32_t *vka_spv_nu_buffers(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);
 uint32_t *vka_spv_layout(const uint32_t *w, size_t nw, int row_major, size_t *out_nw, char *err, size_t errn);
 // PEANUTS end
+
+// PEANUTS begin: a module's reads of a uniform or storage buffer descriptor array at an index that is not a constant marked NonUniform,
+// with ShaderNonUniform and the array capability it needs (and SPV_EXT_descriptor_indexing before SPIR-V 1.5). Vulkan takes an unmarked
+// index as the same in every invocation of a subgroup, and a driver takes one invocation's descriptor for the whole wave: Hagi's skinned
+// models read position_matrix at a per-vertex index and a vertex in another descriptor flew across the screen (vka_guest.c). A malloc'd
+// copy (*out_nw words), NULL with err empty when there is nothing to mark, NULL with the reason in err when it cannot be rewritten
+uint32_t *vka_spv_nu_buffers(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);
+uint32_t *vka_spv_layout(const uint32_t *w, size_t nw, int row_major, size_t *out_nw, char *err, size_t errn);
+// PEANUTS end
