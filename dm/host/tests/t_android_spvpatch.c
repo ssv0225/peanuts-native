@@ -403,6 +403,32 @@ static int storage_of(const uint32_t *w, size_t n, uint32_t var) {
     for (size_t i = 5; i < n && (w[i] >> 16); i += w[i] >> 16) if ((w[i] & 0xffff) == 59 && w[i + 2] == var) return (int)w[i + 3];
     return -1;
 }
+// PEANUTS begin: a uniform buffer descriptor array (set 0 binding 0) read at an index from the vertex input, with a nested member access
+static const uint32_t NU_UBO[] = {
+    0x07230203u, 0x00010300u, 0x00070000u, 0x0000001du, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0007000fu, 0x00000000u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
+    0x00000003u, 0x00040005u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00030005u, 0x00000004u, 0x00000062u,
+    0x00030047u, 0x00000005u, 0x00000002u, 0x00050048u, 0x00000005u, 0x00000000u, 0x00000023u, 0x00000000u,
+    0x00040048u, 0x00000005u, 0x00000000u, 0x00000005u, 0x00050048u, 0x00000005u, 0x00000000u, 0x00000007u,
+    0x00000010u, 0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u, 0x00000021u,
+    0x00000000u, 0x00040047u, 0x00000002u, 0x0000001eu, 0x00000000u, 0x00040047u, 0x00000003u, 0x0000001eu,
+    0x00000000u, 0x00020013u, 0x00000006u, 0x00030021u, 0x00000007u, 0x00000006u, 0x00030016u, 0x00000008u,
+    0x00000020u, 0x00040017u, 0x00000009u, 0x00000008u, 0x00000004u, 0x00040018u, 0x0000000au, 0x00000009u,
+    0x00000004u, 0x0003001eu, 0x00000005u, 0x0000000au, 0x00040015u, 0x0000000bu, 0x00000020u, 0x00000000u,
+    0x0004002bu, 0x0000000bu, 0x0000000cu, 0x00000004u, 0x0004001cu, 0x0000000du, 0x00000005u, 0x0000000cu,
+    0x00040020u, 0x0000000eu, 0x00000002u, 0x0000000du, 0x0004003bu, 0x0000000eu, 0x00000004u, 0x00000002u,
+    0x00040020u, 0x0000000fu, 0x00000002u, 0x00000005u, 0x00040020u, 0x00000010u, 0x00000002u, 0x0000000au,
+    0x00040020u, 0x00000011u, 0x00000001u, 0x00000009u, 0x0004003bu, 0x00000011u, 0x00000002u, 0x00000001u,
+    0x00040020u, 0x00000012u, 0x00000003u, 0x00000009u, 0x0004003bu, 0x00000012u, 0x00000003u, 0x00000003u,
+    0x0004002bu, 0x0000000bu, 0x00000013u, 0x00000000u, 0x00050036u, 0x00000006u, 0x00000001u, 0x00000000u,
+    0x00000007u, 0x000200f8u, 0x00000014u, 0x0004003du, 0x00000009u, 0x00000015u, 0x00000002u, 0x00050051u,
+    0x00000008u, 0x00000016u, 0x00000015u, 0x00000000u, 0x0004006du, 0x0000000bu, 0x00000017u, 0x00000016u,
+    0x00050089u, 0x0000000bu, 0x00000018u, 0x00000017u, 0x0000000cu, 0x00050041u, 0x0000000fu, 0x00000019u,
+    0x00000004u, 0x00000018u, 0x00050041u, 0x00000010u, 0x0000001au, 0x00000019u, 0x00000013u, 0x0004003du,
+    0x0000000au, 0x0000001bu, 0x0000001au, 0x00050091u, 0x00000009u, 0x0000001cu, 0x0000001bu, 0x00000015u,
+    0x0003003eu, 0x00000003u, 0x0000001cu, 0x000100fdu, 0x00010038u,
+};
+// PEANUTS end
 int main(void) {
     int val = have_val();
     size_t n = sizeof SPV_TRI_VERT / 4, on = 0; char err[200] = "";
@@ -1232,6 +1258,83 @@ int main(void) {
             if (d) closedir(d);
             printf("t_android_spvpatch: %d modules with Int64 in %s: %d rewritten (%d conversions), %d refused, %d invalid\n", with, idir, done, conv, refused, bad);
         }
+    }
+    // PEANUTS end
+    // PEANUTS begin: a uniform buffer descriptor array at a computed index marked NonUniform (vka_spv_nu_buffers)
+    {
+        size_t un = 0; char uerr[128] = "";
+        uint32_t *nu = vka_spv_nu_buffers(NU_UBO, sizeof NU_UBO / 4, &un, uerr, sizeof uerr);
+        CHECK(nu && un > sizeof NU_UBO / 4, "nu buffers marks the UBO array (%s)", uerr);
+        if (nu) {
+            int cap_shader = 0, cap_ubo = 0, decs = 0;
+            for (size_t i = 5; i < un && (nu[i] >> 16); i += nu[i] >> 16) {
+                uint32_t op = nu[i] & 0xffff;
+                if (op == 17 && nu[i + 1] == 5301) cap_shader = 1;
+                if (op == 17 && nu[i + 1] == 5306) cap_ubo = 1;
+                if (op == 71 && nu[i + 2] == 5300) decs++;
+            }
+            CHECK(cap_shader && cap_ubo, "ShaderNonUniform (%d) + UniformBufferArrayNonUniformIndexing (%d)", cap_shader, cap_ubo);
+            CHECK(decs >= 2, "the chain and the load are NonUniform (%d decorations)", decs);
+            if (val) CHECK(validate(nu, un, "nu buffers"), "patched UBO array module valid");
+            free(nu);
+        }
+        uerr[0] = 0; un = 0;
+        uint32_t *none = vka_spv_nu_buffers(SPV_TRI_VERT, sizeof SPV_TRI_VERT / 4, &un, uerr, sizeof uerr);
+        CHECK(!none && !uerr[0], "a module with no array access returns nothing and no error (%s)", uerr);
+        free(none);
+    }
+    // PEANUTS end
+    // PEANUTS begin: Hagi's layouts normalized (vka_spv_layout): a uniform block whose member 0 is mat4[2] carries ArrayStride on the member
+    // (illegal; it belongs on the array type) and MatrixStride with no orientation
+    {
+        static const uint32_t LAY_BAD[] = {
+            0x07230203u, 0x00010300u, 0x00070000u, 0x00000010u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+            0x00000000u, 0x00000001u, 0x0006000fu, 0x00000000u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
+            0x00040005u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00040047u, 0x00000002u, 0x0000001eu, 0x00000000u,
+            0x00030047u, 0x00000003u, 0x00000002u, 0x00050048u, 0x00000003u, 0x00000000u, 0x00000023u, 0x00000000u,
+            0x00050048u, 0x00000003u, 0x00000000u, 0x00000007u, 0x00000010u, 0x00050048u, 0x00000003u, 0x00000000u,
+            0x00000006u, 0x00000040u, 0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u,
+            0x00000021u, 0x00000000u, 0x00020013u, 0x00000005u, 0x00030021u, 0x00000006u, 0x00000005u, 0x00030016u,
+            0x00000007u, 0x00000020u, 0x00040017u, 0x00000008u, 0x00000007u, 0x00000004u, 0x00040018u, 0x00000009u,
+            0x00000008u, 0x00000004u, 0x00040015u, 0x0000000au, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000au,
+            0x0000000bu, 0x00000002u, 0x0004001cu, 0x0000000cu, 0x00000009u, 0x0000000bu, 0x0003001eu, 0x00000003u,
+            0x0000000cu, 0x00040020u, 0x0000000du, 0x00000002u, 0x00000003u, 0x0004003bu, 0x0000000du, 0x00000004u,
+            0x00000002u, 0x00040020u, 0x0000000eu, 0x00000003u, 0x00000008u, 0x0004003bu, 0x0000000eu, 0x00000002u,
+            0x00000003u, 0x00050036u, 0x00000005u, 0x00000001u, 0x00000000u, 0x00000006u, 0x000200f8u, 0x0000000fu,
+            0x000100fdu, 0x00010038u,
+        };
+        size_t ln = 0; char lerr[128] = "";
+        uint32_t *fix = vka_spv_layout(LAY_BAD, sizeof LAY_BAD / 4, 0, &ln, lerr, sizeof lerr);
+        CHECK(fix && ln > sizeof LAY_BAD / 4, "layout normalization rewrites the module (%s)", lerr);
+        if (fix) {
+            int member_stride = 0, type_stride = 0, col = 0, row = 0;
+            for (size_t i = 5; i < ln && (fix[i] >> 16); i += fix[i] >> 16) {
+                uint32_t op = fix[i] & 0xffff;
+                if (op == 72 && fix[i + 3] == 6) member_stride = 1;
+                if (op == 72 && fix[i + 3] == 5) col = 1;
+                if (op == 72 && fix[i + 3] == 4) row = 1;
+                if (op == 71 && fix[i + 2] == 6 && fix[i + 1] == 0xcu && fix[i + 3] == 0x40u) type_stride = 1;
+            }
+            CHECK(!member_stride, "the member's illegal ArrayStride is gone");
+            CHECK(type_stride, "the array type carries ArrayStride 64");
+            CHECK(col && !row, "a missing matrix orientation becomes ColMajor (col %d row %d)", col, row);
+            if (val) CHECK(validate(fix, ln, "layout"), "normalized module valid");
+            free(fix);
+        }
+        lerr[0] = 0; ln = 0;
+        uint32_t *rf = vka_spv_layout(LAY_BAD, sizeof LAY_BAD / 4, 1, &ln, lerr, sizeof lerr);
+        CHECK(rf, "layout normalization with RowMajor (%s)", lerr);
+        if (rf) {
+            int row2 = 0;
+            for (size_t i = 5; i < ln && (rf[i] >> 16); i += rf[i] >> 16)
+                if ((rf[i] & 0xffff) == 72 && rf[i + 3] == 4) row2 = 1;
+            CHECK(row2, "DM_VK_GUEST_LAYOUT=row gives RowMajor");
+            free(rf);
+        }
+        lerr[0] = 0; ln = 0;
+        uint32_t *none2 = vka_spv_layout(SPV_TRI_VERT, sizeof SPV_TRI_VERT / 4, 0, &ln, lerr, sizeof lerr);
+        CHECK(!none2 && !lerr[0], "a module with no illegal layout returns nothing and no error (%s)", lerr);
+        free(none2);
     }
     // PEANUTS end
     printf("t_android_spvpatch: %s%s\n", g_fail ? "FAILED" : "ok", val ? "" : " (no spirv-val: structure only)");

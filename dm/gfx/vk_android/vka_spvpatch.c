@@ -2593,3 +2593,219 @@ done:
     return o.w;   // NULL when the module declares no Int64
 }
 // PEANUTS end
+// PEANUTS begin
+// Reads of a uniform or storage buffer descriptor array at an index the shader computes must say so with NonUniform: Vulkan takes an
+// unmarked index to be the same in every invocation of a subgroup, and a driver takes one invocation's descriptor for the whole wave.
+// Hagi's skinned models take position_matrix[in_MatIdx.x / 16] per vertex, so a vertex whose bank differed from the wave's read another
+// bank's matrix and flew across the screen (Super Mario Sunshine's seagulls and Mario: giant flat triangles). Upstream's
+// vk_android_spv.py nonuniform_arrays marks image / sampler arrays the same way. Each access chain into an array of blocks at an index
+// that is not a constant is decorated NonUniform, with its load and what the load becomes, and the module gets ShaderNonUniform and the
+// uniform / storage buffer array capability it needs (and SPV_EXT_descriptor_indexing before SPIR-V 1.5). A malloc'd copy (*out_nw
+// words); NULL with err empty when there is nothing to mark, NULL with the reason in err when it cannot be rewritten.
+enum { NU_OpExtension = 10, NU_OpCapability = 17, NU_OpName = 5, NU_OpMemberName = 6, NU_OpString = 7, NU_OpSource = 3, NU_OpSourceExtension = 4,
+       NU_OpExtInstImport = 11, NU_OpEntryPoint = 15, NU_OpExecutionMode = 16, NU_OpTypeArray = 28, NU_OpTypeRuntimeArray = 29, NU_OpTypeStruct = 30,
+       NU_OpTypePointer = 32, NU_OpConstant = 43, NU_OpConstantNull = 46, NU_OpVariable = 59, NU_OpLoad = 61, NU_OpAccessChain = 65,
+       NU_OpInBoundsAccessChain = 66, NU_OpPtrAccessChain = 67, NU_OpDecorate = 71, NU_OpMemberDecorate = 72, NU_OpCopyObject = 83 };
+enum { NU_DecNonUniform = 5300, NU_CapShaderNonUniform = 5301, NU_CapUniformBufferArray = 5306, NU_CapStorageBufferArray = 5308 };
+enum { NU_StorageUniform = 2, NU_StorageBuffer = 12 };
+
+uint32_t *vka_spv_nu_buffers(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn) {
+#define NU_FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    unsigned char *isconst = NULL, *arrvar = NULL, *mark = NULL, *isstruct = NULL;
+    uint32_t *ptee = NULL, *aelem = NULL;
+    vec_t o = {0};
+    size_t cap_end = 5, ext_end = 5, dec_end = 5, nmarked = 0;
+    int need_ubo = 0, need_ssbo = 0, ok = 1;
+    if (err && errn) err[0] = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) NU_FAIL("not SPIR-V");
+    uint32_t bound = w[3];
+    if (bound < 1 || bound > (1u << 22)) NU_FAIL("bad id bound");
+    isconst = calloc(bound, 1); arrvar = calloc(bound, 1); mark = calloc(bound, 1); isstruct = calloc(bound, 1);
+    ptee = calloc(bound, 4); aelem = calloc(bound, 4);
+    if (!isconst || !arrvar || !mark || !isstruct || !ptee || !aelem) NU_FAIL("out of memory");
+    for (size_t i = 5; i < nw; ) {
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if (!cnt || i + cnt > nw) NU_FAIL("truncated instruction");
+        if (op == NU_OpCapability) cap_end = i + cnt;
+        else if (op == NU_OpExtension) ext_end = i + cnt;
+        if (op == NU_OpDecorate || op == NU_OpMemberDecorate || op == NU_OpName || op == NU_OpMemberName || op == NU_OpString || op == NU_OpSource ||
+            op == NU_OpSourceExtension || op == NU_OpExtension || op == NU_OpCapability || op == NU_OpExtInstImport || op == NU_OpEntryPoint || op == NU_OpExecutionMode)
+            dec_end = i + cnt;
+        if (op == NU_OpConstant || op == NU_OpConstantNull) { if (w[i + 2] < bound) isconst[w[i + 2]] = 1; }
+        else if (op == NU_OpTypePointer) { if (w[i + 1] < bound) ptee[w[i + 1]] = w[i + 3]; }
+        else if (op == NU_OpTypeArray || op == NU_OpTypeRuntimeArray) { if (w[i + 1] < bound) aelem[w[i + 1]] = w[i + 2]; }
+        else if (op == NU_OpTypeStruct) { if (w[i + 1] < bound) isstruct[w[i + 1]] = 1; }
+        i += cnt;
+    }
+    if (ext_end < cap_end) ext_end = cap_end;
+    if (dec_end < ext_end) dec_end = ext_end;
+    for (size_t i = 5; i < nw; ) {   // a uniform / storage buffer variable whose pointee is an array of blocks: a descriptor array
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if (op == NU_OpVariable && cnt >= 4) {
+            uint32_t sc = w[i + 3], t = w[i + 1], guard = 0;
+            if (t < bound) t = ptee[t];
+            while (t && t < bound && aelem[t] && guard++ < 32) t = aelem[t];
+            if (t && t < bound && isstruct[t] && (sc == NU_StorageUniform || sc == NU_StorageBuffer)) arrvar[w[i + 2]] = (sc == NU_StorageUniform ? 1 : 2);
+        }
+        i += cnt;
+    }
+    for (size_t i = 5; i < nw; ) {   // an access chain into one at an index that is not a constant
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if ((op == NU_OpAccessChain || op == NU_OpInBoundsAccessChain || op == NU_OpPtrAccessChain) && cnt >= 5) {
+            uint32_t base = w[i + 3], idx = w[i + 4];
+            if (base < bound && arrvar[base] && idx < bound && !isconst[idx]) {
+                mark[w[i + 2]] = 1;
+                if (arrvar[base] == 1) need_ubo = 1; else need_ssbo = 1;
+            }
+        }
+        i += cnt;
+    }
+    if (!need_ubo && !need_ssbo) goto none;
+    for (int pass = 0; pass < 6; pass++) {   // the load of it and what the load becomes
+        int changed = 0;
+        for (size_t i = 5; i < nw; ) {
+            size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+            if ((op == NU_OpLoad || op == NU_OpCopyObject || op == NU_OpAccessChain || op == NU_OpInBoundsAccessChain || op == NU_OpPtrAccessChain) &&
+                cnt >= 4 && w[i + 3] < bound && mark[w[i + 3]] && !mark[w[i + 2]]) { mark[w[i + 2]] = 1; changed = 1; }
+            i += cnt;
+        }
+        if (!changed) break;
+    }
+    {
+        int have_shader = 0, have_ubo = 0, have_ssbo = 0, have_ext = 0;
+        static const char ext_name[] = "SPV_EXT_descriptor_indexing";
+        size_t ext_words = (sizeof ext_name + 3) / 4;
+        for (size_t i = 5; i < nw; ) {
+            size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+            if (op == NU_OpCapability && cnt >= 2) {
+                if (w[i + 1] == NU_CapShaderNonUniform) have_shader = 1;
+                else if (w[i + 1] == NU_CapUniformBufferArray) have_ubo = 1;
+                else if (w[i + 1] == NU_CapStorageBufferArray) have_ssbo = 1;
+            } else if (op == NU_OpExtension && cnt - 1 == ext_words && !memcmp(&w[i + 1], ext_name, sizeof ext_name)) have_ext = 1;
+            else if (op == NU_OpDecorate && cnt >= 3 && w[i + 2] == NU_DecNonUniform && w[i + 1] < bound) mark[w[i + 1]] = 0;
+            i += cnt;
+        }
+        for (uint32_t k = 0; k < bound; k++) nmarked += mark[k] != 0;
+        if (!nmarked) goto none;
+        int need_ext = w[1] < 0x10500u && !have_ext;
+        ok = put_n(&o, w, 5);
+        for (size_t i = 5; i < nw && ok; ) {
+            size_t cnt = w[i] >> 16;
+            if (i == cap_end) {
+                if (!have_shader) { uint32_t x[2] = {2u << 16 | NU_OpCapability, NU_CapShaderNonUniform}; ok = ok && put_n(&o, x, 2); }
+                if (need_ubo && !have_ubo) { uint32_t x[2] = {2u << 16 | NU_OpCapability, NU_CapUniformBufferArray}; ok = ok && put_n(&o, x, 2); }
+                if (need_ssbo && !have_ssbo) { uint32_t x[2] = {2u << 16 | NU_OpCapability, NU_CapStorageBufferArray}; ok = ok && put_n(&o, x, 2); }
+            }
+            if (i == ext_end && need_ext) {
+                ok = ok && put(&o, (uint32_t)((1 + ext_words) << 16) | NU_OpExtension);
+                for (size_t k = 0; k < ext_words && ok; k++) {
+                    uint32_t lane = 0;
+                    for (size_t b = 0; b < 4; b++) { size_t at = k * 4 + b; if (at < sizeof ext_name) lane |= (uint32_t)(unsigned char)ext_name[at] << (8 * b); }
+                    ok = ok && put(&o, lane);
+                }
+            }
+            if (i == dec_end) for (uint32_t k = 0; k < bound && ok; k++) if (mark[k]) {
+                uint32_t x[3] = {3u << 16 | NU_OpDecorate, k, NU_DecNonUniform}; ok = ok && put_n(&o, x, 3);
+            }
+            ok = ok && put_n(&o, w + i, cnt); i += cnt;
+        }
+        if (!ok) { *out_nw = 0; goto fail; }
+        *out_nw = o.n;
+        free(isconst); free(arrvar); free(mark); free(isstruct); free(ptee); free(aelem);
+        return o.w;
+    }
+none:
+    free(isconst); free(arrvar); free(mark); free(isstruct); free(ptee); free(aelem); free(o.w);
+    return NULL;
+fail:
+    free(isconst); free(arrvar); free(mark); free(isstruct); free(ptee); free(aelem); free(o.w);
+    return NULL;
+#undef NU_FAIL
+}
+// PEANUTS: Hagi's shaders carry two illegal layout decorations: ArrayStride on a struct member (it belongs on the member's array type) and a
+// MatrixStride without RowMajor or ColMajor. NVIDIA tolerates both; Turnip need not lay the same constants out, and a wrong orientation or
+// stride turns a matrix or a UV into garbage. This moves the stride onto the array type and gives each matrix the orientation the data uses
+// (ColMajor, the GLSL default; row_major = 1 for RowMajor). NULL with err empty when nothing was wrong.
+uint32_t *vka_spv_layout(const uint32_t *w, size_t nw, int row_major, size_t *out_nw, char *err, size_t errn) {
+    vec_t o = {0};
+    uint32_t bound;
+    unsigned char *isarr = NULL, *has_stride = NULL, *mn = NULL, *mstride = NULL, *orient = NULL;
+    uint32_t *mtype = NULL;
+    int ok = 1, changed = 0;
+    if (err && errn) err[0] = 0;
+    if (nw < 5 || w[0] != 0x07230203u) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    bound = w[3];
+    if (!bound || bound > (1u << 22)) { snprintf(err, errn, "bad id bound"); return NULL; }
+    isarr = calloc(bound, 1); has_stride = calloc(bound, 1); mn = calloc(bound, 1);
+    mstride = calloc((size_t)bound * 32, 1); orient = calloc((size_t)bound * 32, 1);
+    mtype = calloc((size_t)bound * 32, 4);
+    if (!isarr || !has_stride || !mn || !mstride || !orient || !mtype) { snprintf(err, errn, "out of memory"); goto fail; }
+    for (size_t i = 5; i < nw; ) {
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if (!cnt || i + cnt > nw) { snprintf(err, errn, "truncated"); goto fail; }
+        if (op == 28 || op == 29) { if (w[i + 1] < bound) isarr[w[i + 1]] = 1; }
+        else if (op == 30 && cnt >= 3) {
+            uint32_t id = w[i + 1];
+            if (id < bound) { uint32_t n = (uint32_t)(cnt - 2); if (n > 32) n = 32; mn[id] = (unsigned char)n; for (uint32_t k = 0; k < n; k++) mtype[(size_t)id * 32 + k] = w[i + 2 + k]; }
+        } else if (op == 71 && cnt >= 3 && w[i + 2] == 6) { if (w[i + 1] < bound) has_stride[w[i + 1]] = 1; }
+        else if (op == 72 && cnt >= 4) {
+            uint32_t id = w[i + 1], m = w[i + 2], dec = w[i + 3];
+            if (id < bound && m < 32) {
+                if (dec == 7) mstride[(size_t)id * 32 + m] = 1;
+                else if (dec == 4) orient[(size_t)id * 32 + m] = 1;
+                else if (dec == 5) orient[(size_t)id * 32 + m] = 2;
+            }
+        }
+        i += cnt;
+    }
+    size_t dec_end = 5;
+    for (size_t i = 5; i < nw; ) {
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if (op == 71 || op == 72 || op == 5 || op == 6 || op == 7 || op == 3 || op == 4 || op == 10 || op == 17 || op == 11 || op == 15 || op == 16)
+            dec_end = i + cnt;
+        i += cnt;
+    }
+    ok = put_n(&o, w, 5);
+    for (size_t i = 5; i < nw && ok; ) {
+        size_t cnt = w[i] >> 16; uint32_t op = w[i] & 0xffffu;
+        if (i == dec_end) {
+            for (size_t k = 5; k < nw && ok; ) {   // the ArrayStride that was on a member, on its array type
+                size_t c2 = w[k] >> 16; uint32_t o2 = w[k] & 0xffffu;
+                if (o2 == 72 && c2 >= 5 && w[k + 3] == 6) {
+                    uint32_t id = w[k + 1], m = w[k + 2], s = w[k + 4];
+                    if (id < bound && m < mn[id]) {
+                        uint32_t t = mtype[(size_t)id * 32 + m];
+                        if (t < bound && isarr[t] && !has_stride[t]) { uint32_t x[4] = {4u << 16 | 71u, t, 6u, s}; ok = ok && put_n(&o, x, 4); has_stride[t] = 1; }
+                    }
+                }
+                k += c2;
+            }
+            for (size_t k = 5; k < nw && ok; ) {   // the orientation a MatrixStride lacks
+                size_t c2 = w[k] >> 16; uint32_t o2 = w[k] & 0xffffu;
+                if (o2 == 72 && c2 >= 4 && w[k + 3] == 7) {
+                    uint32_t id = w[k + 1], m = w[k + 2];
+                    if (id < bound && m < 32 && !orient[(size_t)id * 32 + m]) {
+                        uint32_t x[4] = {4u << 16 | 72u, id, m, row_major ? 4u : 5u}; ok = ok && put_n(&o, x, 4);
+                        orient[(size_t)id * 32 + m] = row_major ? 1 : 2; changed = 1;
+                    }
+                }
+                k += c2;
+            }
+        }
+        if (op == 72 && cnt >= 5 && w[i + 3] == 6) changed = 1;   // the illegal member ArrayStride is dropped
+        else ok = ok && put_n(&o, w + i, cnt);
+        i += cnt;
+    }
+    if (!ok) { snprintf(err, errn, "out of memory"); goto fail; }
+    if (!changed) goto none;
+    *out_nw = o.n;
+    free(isarr); free(has_stride); free(mn); free(mstride); free(orient); free(mtype);
+    return o.w;
+none:
+    free(isarr); free(has_stride); free(mn); free(mstride); free(orient); free(mtype); free(o.w);
+    return NULL;
+fail:
+    free(isarr); free(has_stride); free(mn); free(mstride); free(orient); free(mtype); free(o.w);
+    return NULL;
+}
+// PEANUTS end
