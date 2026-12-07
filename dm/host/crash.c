@@ -263,10 +263,10 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         fprintf(stderr, "[dm] crash thread: %s; main build %s\n", g_thread_line && g_thread_line(tb, sizeof tb) ? tb : "not a guest thread", *mb ? mb : "-"); }
     // What the registers point at: the first six words of each readable target (read with vm_read_overwrite, which fails instead of faulting); a word inside a module prints as a module offset, so an object's vtable names its class
     for (int i = 0; i < 29; i++) {
-        uint64_t a = PLAT_UC_X(uc, i), w[6];
+        uint64_t a = PLAT_UC_X(uc, i), w[8];
         if (a < 0x100000000ull || (a & 7) || plat_mem_read(a, w, sizeof w)) continue;
         fprintf(stderr, "[dm] *x%d:", i);
-        for (int k = 0; k < 6; k++) off("", w[k]);
+        for (int k = 0; k < 8; k++) off("", w[k]);
         fputc('\n', stderr);
     }
     dm_backtrace(PLAT_UC_FP(uc));

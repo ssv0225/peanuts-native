@@ -70,10 +70,6 @@ HLE_FORCE("_ZN2nn3ldn20AddAcceptFilterEntryENS0_10MacAddressE", "local wireless:
 HLE_FORCE("_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE", "local wireless: the co-op module's, else cut", Result, h_ldn_Policy, int p) { LDN_N; int64_t r_ = cn ? (int64_t)coop_ldn_set_accept_policy(cn, p) : (int64_t)(RES_FAIL); dm_coop_trace(__func__, r_); return r_; }
 HLE_FORCE("_ZN2nn3ldn6RejectENS0_11Ipv4AddressE", "local wireless: the co-op module's, else cut", Result, h_ldn_Reject, uint32_t a) { LDN_N; int64_t r_ = cn ? (int64_t)coop_ldn_reject(cn, a) : (int64_t)(RES_FAIL); dm_coop_trace(__func__, r_); return r_; }
 HLE_FORCE("_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE", "local wireless: the co-op module's, else cut", Result, h_ldn_NetCfg, void *o) { LDN_N; int64_t r_ = cn ? (int64_t)coop_ldn_network_config(cn, o) : (int64_t)(RES_FAIL); dm_coop_trace(__func__, r_); return r_; }
-// How the console's radio is shared with its wireless controllers while the LDN runs: nothing to set here. Unhooked it reaches the SDK's own call, whose service object only the SDK's
-// Initialize makes (hooked above): a null read (Super Smash Bros. Ultimate calls it right after Initialize)
-HLE_FORCE("_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE", "local wireless: wireless controllers alongside it; nothing to set, reports success with the co-op module, else cut", Result, h_ldn_WlCtl, int r) {
-    LDN_N; (void)r; int64_t r_ = cn ? (int64_t)RES_OK : (int64_t)(RES_FAIL); dm_coop_trace(__func__, r_); return r_; }
 
 // ---------- socket: offline. Initialization succeeds (the network library's global init depends on it), every later operation fails with errno = ENETDOWN ----------
 enum { SK_ENETDOWN = 100, SK_ENETDOWN_OFF = 50, SK_EAI_FAIL = 4 };   // PEANUTS(upstream-candidate): Linux's ENETDOWN, as Horizon numbers socket errors (hle_net.c SK_ENETDOWN), only with a co-op node; SK_ENETDOWN_OFF without one   // PEANUTS
@@ -170,7 +166,6 @@ HLE_FORCE("_ZN2nn7friends12SetAllocatorEPFPvmEPFvS1_mE", "friends library alloca
 HLE_FORCE("_ZN2nn7friends13GetFriendListEPiPNS0_6FriendERKNS_7account3UidEiiRKNS0_12FriendFilterE", "friend list is empty (cut)", Result, h_fr_List2,
           int *count, void *out, const void *uid, int off, int n, const void *filt) { (void)out; (void)uid; (void)off; (void)n; (void)filt; if (count) *count = 0; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends27CheckFriendListAvailabilityEPbRKNS_7account3UidE", "friend list unavailable (cut)", Result, h_fr_ListAvail, uint8_t *out, const void *uid) { (void)uid; *out = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn7friends32CheckBlockedUserListAvailabilityEPbRKNS_7account3UidE", "blocked user list unavailable (cut)", Result, h_fr_BlockedAvail, uint8_t *out, const void *uid) { (void)uid; if (out) *out = 0; return RES_OK; }
 HLE_FORCE("_ZN2nn7friends25EnsureFriendListAvailableEPNS0_12AsyncContextERKNS_7account3UidE", "friend list (cut): the request fails at once", Result, h_fr_ListEnsure, void *ctx, const void *uid) { (void)ctx; (void)uid; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7friends12AsyncContext7HasDoneEPb", "async context: always done", Result, h_fr_AcHasDone, void *self, uint8_t *done) { (void)self; *done = 1; return RES_OK; }
 // PEANUTS(upstream-candidate): succeeds while a co-op node exists, as the older overload (hle_friends.c, local play's play history)
@@ -218,14 +213,6 @@ HLE_FORCE("_ZN2nn3pdm30QueryApplicationPlayStatisticsEPNS0_25ApplicationPlayStat
 HLE_FORCE("_ZN2nn3web13ShowLobbyPageEPNS0_20LobbyPageReturnValueERKNS0_16ShowLobbyPageArgE", "online lobby web applet (cut)", Result, h_web_Lobby, void *rv, const void *arg) { (void)rv; (void)arg; LOG("web::ShowLobbyPage (cut)"); return RES_FAIL; }
 // Tears of the Kingdom imports the general web page applet too (the game constructs the return value itself, so it stays as constructed)
 HLE_FORCE("_ZN2nn3web11ShowWebPageEPNS0_18WebPageReturnValueERKNS0_14ShowWebPageArgE", "web page applet (cut)", Result, h_web_Page, void *rv, const void *arg) { (void)rv; (void)arg; LOG("web::ShowWebPage (cut)"); return RES_FAIL; }
-// Octopath Traveler 0 imports the offline HTML page applet too (pages shipped in the game's HTML document NCA, which the host does not extract).
-// BioShock Infinite (SDK 9.3.1) shows two offline EULA/privacy pages at boot and loops until ShowOfflineHtmlPage returns RES_OK with OfflineExitReason == 4 (CallbackUrlReached, offset 0 in OfflineHtmlPageReturnValue).
-HLE_FORCE("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", "offline HTML page applet (auto-accepted)", Result, h_web_Offline, void *rv, const void *arg) {
-    (void)arg;
-    if (rv) *(uint32_t *)rv = 4; // OfflineExitReason::CallbackUrlReached
-    LOG("web::ShowOfflineHtmlPage (auto-accepted)");
-    return RES_OK;
-}
 // The offline HTML page applet is hle_web.c's: Octopath Traveler 0 imports it, and Super Mario 3D All-Stars' Sunshine drives it as a session (a page from the game's HTML document NCA)
 
 // ---------- C interface (nnsocket* / nnssl*): offline as well. The arguments are all in registers and the host does not look at them ----------
