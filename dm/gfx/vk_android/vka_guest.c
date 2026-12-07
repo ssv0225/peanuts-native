@@ -5,6 +5,7 @@
 #include "vk_android.h"
 #include "vka_guest_ext.h"
 #include "vka_guest_crop.h"
+#include "vka_spvpatch.h"
 #include "game_profile.h"
 #include <dlfcn.h>
 
@@ -33,7 +34,6 @@ static VkResult fp_vkCreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint
 GUEST_BIGSTACK(fp_vkCreateGraphicsPipelines)
 // The other calls the host FPCR matters for: (name, return, params, args)
 #define GUEST_FP(X) \
-    X(vkCreateShaderModule, VkResult, (VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out), (d, ci, NULL, out)) \
     X(vkCreateComputePipelines, VkResult, (VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *out), (d, c, n, ci, NULL, out)) \
     X(vkDeviceWaitIdle, VkResult, (VkDevice d), (d)) \
     X(vkWaitForFences, VkResult, (VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t t), (d, n, f, all, t)) \
@@ -46,6 +46,37 @@ GUEST_BIGSTACK(fp_vkCreateGraphicsPipelines)
     GUEST_BIGSTACK(fp_##f)
 GUEST_FP(FP_WRAP)
 #undef FP_WRAP
+// The descriptor-array patch (vka_spv_nu_buffers) can only be used when the device enables the two non-uniform list indexing features.
+static int guest_nu_on(void) { static int v = -1; if (v < 0) { const char *s = getenv("DM_VK_GUEST_NU"); v = !(s && !atoi(s)); } return v; }
+static int guest_nu_ok;
+// Hagi's modules carry two illegal layout decorations: an ArrayStride on a struct member (it belongs on the member's array type) and a MatrixStride
+// with no RowMajor / ColMajor. NVIDIA tolerates both; Turnip does not lay the same constants out, and Sunshine drew a magnified copy of another part
+// of the world as its background until the modules were normalized (vka_spv_layout). DM_VK_GUEST_LAYOUT=0 leaves them as the game made them; =row
+// gives the matrices RowMajor instead of the GLSL default ColMajor.
+static int guest_layout_on(void) { static int v = -1; if (v < 0) { const char *s = getenv("DM_VK_GUEST_LAYOUT"); v = !(s && !strcmp(s, "0")); } return v; }
+static int guest_layout_row(void) { const char *s = getenv("DM_VK_GUEST_LAYOUT"); return s && !strcmp(s, "row"); }
+static PFN_vkCreateShaderModule fpreal_vkCreateShaderModule;
+static VkResult fp_vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) __attribute__((used));
+static VkResult fp_vkCreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
+    uint32_t *lay = NULL, *nu = NULL; size_t ln = 0, nn = 0; VkShaderModuleCreateInfo patched;
+    const uint32_t *code = ci ? ci->pCode : NULL; size_t cn = ci ? ci->codeSize / 4 : 0; char err[128] = "";
+    if (guest_layout_on() && code && cn >= 5) {
+        lay = vka_spv_layout(code, cn, guest_layout_row(), &ln, err, sizeof err);
+        if (lay) { code = lay; cn = ln; }
+        else if (err[0]) VRED("guest shader: layout normalization: %s", err);
+    }
+    if (guest_nu_on() && guest_nu_ok && code && cn >= 5) {
+        err[0] = 0;
+        nu = vka_spv_nu_buffers(code, cn, &nn, err, sizeof err);
+        if (!nu && err[0]) VRED("guest shader: a descriptor array could not be marked NonUniform: %s", err);
+        if (nu) { code = nu; cn = nn; }
+    }
+    if (ci && code != ci->pCode) { patched = *ci; patched.pCode = (uint32_t *)code; patched.codeSize = cn * 4; ci = &patched; }
+    FP_IN; VkResult r = fpreal_vkCreateShaderModule(d, ci, NULL, out); FP_OUT;
+    free(lay); free(nu);
+    return r;
+}
+GUEST_BIGSTACK(fp_vkCreateShaderModule)
 // PEANUTS (Hades): submissions and queue waits hold their queue's lock (queue_lock below): the host's present copy may go on another queue than the
 // present's (Hades presents on Turnip's queue family 1, which runs no commands), one the game may be submitting to from another thread
 static pthread_mutex_t *queue_lock(VkQueue q);
@@ -69,7 +100,43 @@ static PFN_vkCreateDevice fpreal_vkCreateDevice;
 static VkPhysicalDevice last_physical; static VkDevice last_device;
 static VkResult fp_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) __attribute__((used));
 static VkResult fp_vkCreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
-    FP_IN; VkResult r = fpreal_vkCreateDevice(p, ci, NULL, out); FP_OUT;
+    // The patch above needs two descriptor-indexing features enabled on the guest's device. Add them in whatever representation the guest already
+    // used (VkPhysicalDeviceDescriptorIndexingFeatures, or Vulkan12Features, never both), and only add the structure when it used neither.
+    VkPhysicalDeviceDescriptorIndexingFeatures sup, di; VkDeviceCreateInfo ci2; const VkDeviceCreateInfo *use = ci;
+    VkBool32 *flip1 = NULL, *flip2 = NULL, o1 = 0, o2 = 0;
+    memset(&sup, 0, sizeof sup); sup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    if (guest_nu_on() && ci) {
+        static PFN_vkGetPhysicalDeviceFeatures2 gf2;
+        if (!gf2) gf2 = (PFN_vkGetPhysicalDeviceFeatures2)dlsym(loader, "vkGetPhysicalDeviceFeatures2");
+        if (gf2) {
+            VkPhysicalDeviceFeatures2 f2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &sup};
+            gf2(p, &f2);
+            guest_nu_ok = sup.shaderUniformBufferArrayNonUniformIndexing && sup.shaderStorageBufferArrayNonUniformIndexing;
+        }
+        if (guest_nu_ok) {
+            VkPhysicalDeviceDescriptorIndexingFeatures *gdi = NULL; VkPhysicalDeviceVulkan12Features *g12 = NULL;
+            for (const VkBaseInStructure *s = ci->pNext; s; s = s->pNext) {
+                if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES) gdi = (void *)s;
+                else if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES) g12 = (void *)s;
+            }
+            if (gdi || g12) {
+                // Flip the two bits in the guest's own structure for the call and put them back: the chain already has the right shape, and a
+                // duplicate of a structure type would be invalid.
+                VkBool32 *a1 = gdi ? &gdi->shaderUniformBufferArrayNonUniformIndexing : &g12->shaderUniformBufferArrayNonUniformIndexing;
+                VkBool32 *a2 = gdi ? &gdi->shaderStorageBufferArrayNonUniformIndexing : &g12->shaderStorageBufferArrayNonUniformIndexing;
+                o1 = *a1; o2 = *a2; *a1 = VK_TRUE; *a2 = VK_TRUE;
+                flip1 = a1; flip2 = a2;
+            } else {
+                memset(&di, 0, sizeof di); di.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+                di.shaderUniformBufferArrayNonUniformIndexing = VK_TRUE;
+                di.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                di.pNext = (void *)ci->pNext;
+                ci2 = *ci; ci2.pNext = &di; use = &ci2;
+            }
+        }
+    }
+    FP_IN; VkResult r = fpreal_vkCreateDevice(p, use, NULL, out); FP_OUT;
+    if (flip1) { *flip1 = o1; *flip2 = o2; }
     VLOG("guest vkCreateDevice: %d (%u queue families, %u extensions)", r, ci ? ci->queueCreateInfoCount : 0, ci ? ci->enabledExtensionCount : 0);
     if (r == VK_SUCCESS) { last_physical = p; last_device = *out; }
     return r;
@@ -98,6 +165,7 @@ static void open_loader(void) {
 #define LOADFP(f, ret, params, args) fpreal_##f = (PFN_##f)dlsym(loader, #f); if (!fpreal_##f) die("[RED] guest Vulkan: selected loader lacks " #f);
     GUEST_FP(LOADFP)
     LOADFP(vkCreateDevice, , , )
+    LOADFP(vkCreateShaderModule, , , )
     LOADFP(vkQueueSubmit, , , )
     LOADFP(vkQueueWaitIdle, , , )
 #undef LOADFP
@@ -829,6 +897,7 @@ static void *wrapped(const char *name) {
 #define WRAPPED_FP(f, ret, params, args) if (!strcmp(name, #f)) return (void *)fp_##f##_bs;
     GUEST_FP(WRAPPED_FP)
     WRAPPED_FP(vkCreateDevice, , , )
+    WRAPPED_FP(vkCreateShaderModule, , , )
     WRAPPED_FP(vkQueueSubmit, , , )
     WRAPPED_FP(vkQueueWaitIdle, , , )
 #undef WRAPPED_FP
