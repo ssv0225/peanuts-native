@@ -31,6 +31,7 @@ DM_AUDIO	internal	Audio			text			both						Mac or iOS only
 DM_AUDIO_DUMP	developer	Diagnostics			text			both						
 DM_AUDIO_FEED	developer	Audio			text			both						
 DM_AUDIO_MUTE	internal	Audio			text			both						Mac or iOS only
+DM_AUDIO_SINK_DUMP	developer	Diagnostics			text			both						
 DM_AUDIO_STALL_MS	developer	Diagnostics			text			both						
 DM_AUDREN_TRACE	developer	Diagnostics			text			both						
 DM_AUDREN_WAIT	developer	Game			text			both						
