@@ -342,6 +342,69 @@ def site_plain(ins):
     emit(LDP(S, T, 31, save - dlt)); emit(B(here(), ins.address + 4))
     return start
 
+def select_x18(ins):
+    """A CSEL with one guest x18 source and a normal register destination (nxnative upstream 0b5fd602, issue #2623)."""
+    word = struct.unpack('<I', ins.bytes)[0]
+    rd, rn, rm, cond = word & 31, (word >> 5) & 31, (word >> 16) & 31, (word >> 12) & 15
+    if word & 0x7FE00C00 != 0x1A800000 or rd in (18, 31) or (rn == 18) == (rm == 18) or cond >= 14: return None
+    return rd, (rm if rn == 18 else rn), (cond ^ (rn == 18)), bool(word >> 31)
+
+
+# Only these instructions can carry a proof of a dead register across them. The first operand of a writer is a full xN/wN definition unless the instruction
+# also reads it (including as an address register). A wN definition zeros the high half of xN. Stores, compares and NOP can never end a register's lifetime.
+SELECT_WRITES = set('adr adrp add adds and ands asr bic csel eor ldr ldrb ldrh ldrsb ldrsh ldrsw ldur lsl lsr mov movn movz mul orn orr sbfx sub subs ubfx'.split())
+SELECT_READS = {'cmp', 'cmn', 'tst', 'nop', 'str', 'strb', 'strh', 'stur', 'sturb', 'sturh'}
+
+
+def select_scratch(at, by_address, function_end, rd):
+    """One dead AAPCS64 temporary for a select, or None. The old value must be overwritten before a read on every path, or reach a normal return
+    inside the same unwind function. Keep x0-x8, callee-saved registers and LR out of the search. Calls, unknown instructions, outgoing branches and
+    an exhausted search budget give no proof."""
+    budget = 64
+
+    def dead_after(pc, pending):
+        nonlocal budget
+        if not pending or budget == 0 or pc >= function_end or (ins := by_address.get(pc)) is None: return set()
+        budget -= 1
+        m = ins.mnemonic
+        if m == 'ret' and not ins.op_str: return pending
+        if m == 'b': return dead_after(ins.operands[-1].imm, pending)
+        if m.startswith('b.') or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+            pending = pending - regs_in(ins)
+            return dead_after(pc + 4, pending) & dead_after(ins.operands[-1].imm, pending)
+        if m not in SELECT_WRITES and m not in SELECT_READS: return set()
+        dead = set()
+        if m in SELECT_WRITES and not ins.writeback:
+            dst, _, sources = ins.op_str.partition(',')
+            dst_n = num(dst)
+            if dst_n in pending:
+                reads, _ = regset(ins)
+                if not any(num(name) == dst_n for name in reads | set(re.findall(r'\b[xw]\d+\b', sources))):
+                    dead.add(dst_n)
+        return dead | dead_after(pc + 4, pending - regs_in(ins))
+
+    return min(dead_after(at + 4, set(range(9, 18)) - {rd}), default=None)
+
+
+def MOVX(rd, rm): return 0xAA0003E0 | (rm << 16) | rd   # mov xd, xm (and 0x7FFFFFFF: mov wd, wm)
+
+
+def site_select(ins, args, temp):
+    """Split CSEL on its original flags. Only the arm selecting x18 needs the key page. In that arm the destination's old value is dead, so the
+    destination and one dead temporary can load K18 without touching the guest stack: Sunshine's pitch resampler frees sp while its phase table is
+    live below it, and a scratch save at [sp-16, sp) overwrote the last phase entries (nxnative issue #2623, upstream 0b5fd602)."""
+    rd, other, other_cond, wide = args
+    start, skip = here(), len(patch)
+    emit(NOP)  # filled with the conditional branch once the other arm's address is known
+    emit_tp(temp); emit_slot_addr(temp, rd, 'K18')
+    emit(LDRX(rd, temp) if wide else 0xB9400000 | (temp << 5) | rd)  # ldr wD,[xT] zero-extends the result
+    emit(B(here(), ins.address + 4))
+    struct.pack_into('<I', patch, skip, BEQ(start, here()) | other_cond)
+    if not wide or rd != other: emit(MOVX(rd, other) if wide else MOVX(rd, other) & 0x7FFFFFFF)
+    emit(B(here(), ins.address + 4))
+    return start
+
+
 def site_sp(ins):
     """Destination is sp and a source is x18 (Engage's alloca: mov x18, sp; sub x18, x18, x0; mov sp, x18). site_plain saves its scratch relative to the old sp and would restore it relative to the new one:
     copy the old sp into T first, and after the instruction restore S / T relative to T (without writeback, ldp may use the base register as a destination). x18 is not written, so the slot is not written back"""
@@ -1642,20 +1705,31 @@ class Tracked(dict):
     def __iter__(self): self.read = True; return super().__iter__()
 # PEANUTS(upstream-candidate): actual unwind extents for the scheduled resolver.
 scheduled_bounds = None
+select_ends = None   # nxnative 0b5fd602: unwind extents for the stack-free x18 CSEL rewrite
 
 def analyse_fn(fa, fb):
     """One function's windows (addresses), retry blocks ([(addresses, fall-through)] pairs), retry block interiors, tail call br, jump tables [(br, entry)] in order, and
     whether it read the tables of other functions (a worker only)"""
-    global jumps, tabjumps, scheduled_bounds  # PEANUTS(upstream-candidate)
+    global jumps, tabjumps, scheduled_bounds, select_ends  # PEANUTS(upstream-candidate)
     if os.getpid() != MAIN_PID: jumps, tabjumps = Tracked(), Tracked()   # a worker: only this function's tables, and a note of any read (Tracked)
     own_j, own_t = len(jumps), len(tabjumps)
     insl = disasm_fn(fa, fb)
     ws = find_windows(insl)
     done, tails, rets = set(), [], []
     scheduled_dispatches = {}  # PEANUTS(upstream-candidate): return dispatch windows to the parent
+    selects = {}               # nxnative 0b5fd602: x18 CSELs rewritten without a guest stack spill
+    by_address = None
     for wseg in ws:
         done |= {x.address for x in wseg}
     for j, ins in enumerate(insl):
+        if ins.mnemonic == 'csel' and ins.address not in done:
+            if select_ends is None: select_ends = dict(nso_code.fde_ranges(IMG))
+            fe = select_ends.get(fa)
+            if fe is not None and ins.address < fe <= fb:
+                if arg := select_x18(ins):
+                    if by_address is None: by_address = {p.address: p for p in insl}
+                    t = select_scratch(ins.address, by_address, fe, arg[0])
+                    if t is not None: selects[ins.address] = arg, t
         if ins.mnemonic == 'br' and ins.op_str == 'x18':
             base = width = None
             # 16 instructions back, as for the offset-table form: Hades main+0x1135d0 has six vector moves between the add and the br, which put its adr x18 nine back
@@ -1711,13 +1785,15 @@ def analyse_fn(fa, fb):
         if x.mnemonic in ('b', 'bl', 'cbz', 'cbnz', 'tbz', 'tbnz') or x.mnemonic.startswith('b.'):
             assert x.operands[-1].imm not in rmid, f'branch into retry block {x.address:x}'
     jl, tl = list(dict.items(jumps))[own_j:], list(dict.items(tabjumps))[own_t:]   # this function's tables, in the order found (dict.items: not a read Tracked notes)
-    return [[x.address for x in w] for w in ws], rets, rmid, tails, jl, tl, getattr(jumps, 'read', False) or getattr(tabjumps, 'read', False), scheduled_dispatches  # PEANUTS(upstream-candidate)
+    return [[x.address for x in w] for w in ws], rets, rmid, tails, jl, tl, getattr(jumps, 'read', False) or getattr(tabjumps, 'read', False), scheduled_dispatches, selects  # PEANUTS(upstream-candidate)
 progress('functions')   # PEANUTS(upstream-candidate): analyse_fn in workers, what crosses functions here (above)
 scheduled_dispatches = {}  # PEANUTS(upstream-candidate): merge worker results before global validation
+selects = {}               # nxnative 0b5fd602: x18 CSELs with a proven dead scratch register
 for (fa, fb), r in zip(funcs, in_parallel(analyse_fn, funcs, 'functions')):
     if r[6]: r = analyse_fn(fa, fb)   # it read the jump tables: again with every earlier function's (jumps, tabjumps are this process's now)
-    wl, rets, rmid, tails, jl, tl, _, scheduled = r  # PEANUTS(upstream-candidate)
+    wl, rets, rmid, tails, jl, tl, _, scheduled, sel = r  # PEANUTS(upstream-candidate)
     scheduled_dispatches.update(scheduled)  # PEANUTS(upstream-candidate)
+    selects.update(sel)   # nxnative 0b5fd602
     ws = [[dis(struct.unpack_from('<I', IMG, a)[0], a) for a in w] for w in wl]
     for wseg in ws:
         windows.append(wseg); done |= {x.address for x in wseg}
@@ -1775,6 +1851,7 @@ for n_site, a in enumerate(sorted(kinds)):
         elif m in ('adr', 'adrp'): st = site_pcrel(ins); stat('pcrel')
         elif m == 'blr': st = site_blr(ins); stat('blr')
         elif re.match(r'(sp|wsp),', ins.op_str): st = site_sp(ins); stat('sp')
+        elif a in selects: st = site_select(ins, *selects[a]); stat('select')   # nxnative 0b5fd602
         elif m in ('ret', 'b', 'bl') or (m == 'ldr' and '[' not in ins.op_str): raise RuntimeError(f'{a:x} {m} {ins.op_str}')
         else: st = site_plain(ins); stat('plain')
     elif k == 'tpidr_r': st = site_sysreg_read(ins, 'KTLS'); stat(k)
