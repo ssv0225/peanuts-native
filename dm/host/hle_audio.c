@@ -40,7 +40,12 @@ typedef struct {
     uint64_t wd_n, wd_t;               // watchdog: callback count last seen and when it last moved (under g_aos_lock)
     int stalled, retry_ms; uint64_t retry_at;   // the device stopped calling back (or would not start): the silent sink stands in and the watchdog retries the AudioUnit at retry_at, backing off
     int host_out;                      // PEANUTS: the in-process audio renderer's output (dm_pcmout_open): no feeder ring by default (aa_open)
+    FILE *sdump;                       // PEANUTS: DM_AUDIO_SINK_DUMP, opened once for the first output that records and kept across stream replacements
 } aout;
+#if PLAT_APPLE
+static void sink_dump_open(aout *a) { (void)a; }   // PEANUTS: Android only (DM_AUDIO_SINK_DUMP)
+static void sink_dump_close(aout *a) { (void)a; }
+#endif
 
 // Registry of open outputs: suspended / resumed all at once by the front-end lifecycle (going to background).
 // g_aos_lock also serializes every backend change (Start / Stop / suspend / resume). Start used to mark the output started and pick its backend outside it: a suspend in between
@@ -168,7 +173,24 @@ uint64_t dm_audio_render_calls(void) { return atomic_load_explicit(&g_render_cal
 // as it was, and DM_AUDIO_FEED=0 / 1 turns the ring off / on for any stream
 enum { FEED_RING = 8192, FEED_MIN_BURST = 480, FEED_CHUNK = 240, FEED_MAXCH = 8 };
 struct aa_out { AAudioStream *s; aout *a; int rate, ch; nx_rs rs; int16_t *scratch; uint32_t scratch_frames; _Atomic int lost;
-                int16_t *ring; uint32_t target; _Atomic uint32_t rh, rt; pthread_t ft; _Atomic int frun; int fon; FILE *sdump; };   // the ring, in frames of 48 kHz at the device's channels
+                int16_t *ring; uint32_t target; _Atomic uint32_t rh, rt; pthread_t ft; _Atomic int frun; int fon; };   // the ring, in frames of 48 kHz at the device's channels
+static aout *g_sdump_owner;   // PEANUTS: the output DM_AUDIO_SINK_DUMP records (one file: two writers would truncate and interleave)
+static void sink_dump_open(aout *a) {
+    if (a->sdump) return;
+    const char *e = getenv("DM_AUDIO_SINK_DUMP");
+    if (!e) return;
+    if (!g_sdump_owner) {
+        if ((a->sdump = fopen(e, "wb"))) g_sdump_owner = a;
+        else LOG("[RED] DM_AUDIO_SINK_DUMP cannot open %s", e);
+    } else if (g_sdump_owner != a) {
+        static int said;
+        if (!said) { said = 1; LOG("audio #%d: DM_AUDIO_SINK_DUMP records output #%d only", a->id, g_sdump_owner->id); }
+    }
+}
+static void sink_dump_close(aout *a) {
+    if (a->sdump) { fclose(a->sdump); a->sdump = NULL; }
+    if (g_sdump_owner == a) g_sdump_owner = NULL;
+}
 static void *aa_feeder(void *p) {
     struct aa_out *o = p; aout *a = o->a; int16_t tmp[FEED_CHUNK * FEED_MAXCH];
     dm_host_helper_qos(PLAT_QOS_USER_INTERACTIVE);
@@ -178,7 +200,7 @@ static void *aa_feeder(void *p) {
             uint32_t n = o->target - fill; if (n > FEED_CHUNK) n = FEED_CHUNK;
             n = (uint32_t)(pull_device_x(a, (uint8_t *)tmp, (uint64_t)n * 2 * o->ch, 0) / (2u * o->ch));   // what the game has queued, no silence
             if (!n) { usleep(1500); continue; }
-            if (o->sdump) fwrite(tmp, 2u * o->ch, n, o->sdump);   // diagnostic: the device's own PCM as it enters the ring
+            if (a->sdump) fwrite(tmp, 2u * o->ch, n, a->sdump);   // diagnostic: the device's own PCM as it enters the ring
             for (uint32_t i = 0; i < n; i++) memcpy(o->ring + (size_t)((rt + i) & (FEED_RING - 1)) * o->ch, tmp + (size_t)i * o->ch, 2u * o->ch);
             atomic_store_explicit(&o->rt, rt + n, memory_order_release);
             if (fill + n < o->target) { usleep(500); continue; }   // the queue gave less than asked: look again soon
@@ -189,7 +211,7 @@ static void *aa_feeder(void *p) {
 }
 static void aa_feed_start(struct aa_out *o) {
     if (!o->ring || o->fon) return;
-    if (!o->sdump) { const char *e = getenv("DM_AUDIO_SINK_DUMP"); if (e && !(o->sdump = fopen(e, "wb"))) LOG("[RED] DM_AUDIO_SINK_DUMP cannot open %s", e); }
+    sink_dump_open(o->a);
     atomic_store(&o->rh, 0); atomic_store(&o->rt, 0); atomic_store(&o->frun, 1);
     if (pthread_create(&o->ft, NULL, aa_feeder, o)) { atomic_store(&o->frun, 0); return; }
     o->fon = 1;
@@ -230,6 +252,7 @@ static aaudio_data_callback_result_t aa_render(AAudioStream *s, void *ctx, void 
         if (++a->st_calls % 2000 == 0 && !atomic_load_explicit(&a->st_pending, memory_order_acquire)) {
             uint64_t un = atomic_load(&a->under_n), ubb = atomic_load(&a->under_b);
             uint64_t xr = (uint64_t)(o->s ? AAudioStream_getXRunCount(o->s) : 0);
+            if (xr < a->st_x0) a->st_x0 = 0;   // a replaced stream counts from zero: never report a negative delta
             a->st_report = (audio_stats){a->st_calls, a->st_count, a->st_qsum, un - a->st_u0, ubb - a->st_ub0, xr - a->st_x0, a->st_fmin, a->st_fmax, a->st_gap_max_us, a->st_gaps};
             atomic_store_explicit(&a->st_pending, 1, memory_order_release);
             a->st_fmin = ~0u; a->st_fmax = 0; a->st_qsum = a->st_count = 0; a->st_u0 = un; a->st_ub0 = ubb; a->st_x0 = xr;
@@ -259,7 +282,7 @@ static void aa_error(AAudioStream *s, void *ctx, aaudio_result_t err) {
 static void aa_close(struct aa_out *o) {
     if (o->s) { AAudioStream_close(o->s); o->s = NULL; }
     free(o->scratch); o->scratch = NULL; o->scratch_frames = 0;
-    aa_feed_stop(o); free(o->ring); o->ring = NULL; if (o->sdump) { fclose(o->sdump); o->sdump = NULL; }   // PEANUTS
+    aa_feed_stop(o); free(o->ring); o->ring = NULL;   // PEANUTS (the sink dump belongs to the output and outlives a stream replacement)
 }
 static aaudio_result_t aa_try(struct aa_out *o, int rate) {
     AAudioStreamBuilder *b = NULL; aaudio_result_t r = AAudio_createStreamBuilder(&b);
@@ -285,6 +308,7 @@ static aaudio_result_t aa_open(struct aa_out *o) {
     if (r != AAUDIO_OK) { aaudio_result_t r0 = r; r = aa_try(o, 0); if (r == AAUDIO_OK) LOG("[RED] audio #%d: no 48 kHz stream (%s): resampling to the device's rate", o->a->id, AAudio_convertResultToText(r0)); }
     if (r != AAUDIO_OK) { LOG("[RED] audio #%d: AAudio cannot open an output stream (%s)", o->a->id, AAudio_convertResultToText(r)); atomic_store(&o->lost, 1); return r; }
     o->rate = AAudioStream_getSampleRate(o->s);
+    o->a->st_x0 = 0;   // a new stream's XRun counter starts at zero; the old baseline belonged to the old stream
     if (o->rate != RATE) {
         rs_init(&o->rs, RATE, o->rate, o->ch);
         int32_t cap = AAudioStream_getBufferCapacityInFrames(o->s); if (cap < 256) cap = 256;
@@ -318,6 +342,7 @@ static au_status_t au_create(aout *a) {
 static au_status_t au_start(au_t o) {
     if (!o) return -1;
     if (atomic_load(&o->lost) || !o->s || AAudioStream_getState(o->s) == AAUDIO_STREAM_STATE_DISCONNECTED) { aaudio_result_t r = aa_open(o); if (r != AAUDIO_OK) return r; }
+    o->a->st_prev_ns = 0; o->a->st_gap_max_us = 0; o->a->st_gaps = 0;   // no callback runs while stopped: the pause before this start is not a gap
     aa_feed_start(o);   // PEANUTS
     aaudio_result_t r = AAudioStream_requestStart(o->s);
     if (r != AAUDIO_OK) { atomic_store(&o->lost, 1); aa_feed_stop(o); }   // PEANUTS: feeder stopped (the silent sink takes the queue)
@@ -332,6 +357,7 @@ static void au_stop(au_t o) {
         if (AAudioStream_waitForStateChange(o->s, st, &st, 50000000) != AAUDIO_OK) break;
     if (st != AAUDIO_STREAM_STATE_STOPPED) { LOG("[RED] audio #%d: the AAudio stream did not stop (state %s): closing it", o->a->id, AAudio_convertStreamStateToText(st)); aa_close(o); atomic_store(&o->lost, 1); }
     aa_feed_stop(o);   // PEANUTS: after the last callback
+    o->a->st_prev_ns = 0; o->a->st_gap_max_us = 0; o->a->st_gaps = 0;   // and the pause until the next start is not a gap
 }
 static void au_dispose(au_t o) { if (o) { aa_close(o); free(o); } }
 static void au_teardown(au_t o) { au_dispose(o); }
@@ -550,6 +576,7 @@ static void au_close(void *g, void *lr) {
     au_note(ao(g), "Close", lr);
     au_stop_at(g, NULL);
     aout *a = objmap_del(g);
+    sink_dump_close(a);
     atomic_store_explicit(&a->notify_run, 0, memory_order_release);
     plat_sem_signal(a->notify_sem);
     pthread_join(a->notify_th, NULL);

@@ -72,12 +72,33 @@ class Select(unittest.TestCase):
         self.assertIn('mrs', text)
         self.assertIn('ldr x11, [x13]', text)
 
+    def test_32bit_form_zero_extends(self):
+        ins = decode(csel(5, 18, 6, GT) & ~(1 << 31), SITE)   # csel w5, w18, w6, gt
+        self.assertEqual(scope['select_x18'](ins), (5, 6, LE, False))
+        start = scope['site_select'](ins, (5, 6, LE, False), 13)
+        text = ' ; '.join(f'{d.mnemonic} {d.op_str}' for d in md.disasm(bytes(scope['patch']), start))
+        self.assertIn('ldr w5, [x13]', text)                  # zero-extends the K18 low word
+        self.assertIn('mov w5, w6', text)                     # the other arm, also 32-bit
+
+    def test_other_register_arm_moves(self):
+        ins = decode(csel(5, 18, 6, GT), SITE)                # gt selects x18, so the other arm moves x6 into x5
+        start = scope['site_select'](ins, (5, 6, LE, True), 13)
+        text = ' ; '.join(f'{d.mnemonic} {d.op_str}' for d in md.disasm(bytes(scope['patch']), start))
+        self.assertIn('mov x5, x6', text)
+        self.assertNotIn('sp', text)
+
     def test_dead_temporary_needs_a_write_before_any_read(self):
         # mov x9, x1 ; ret  -> x9 is written before it is read on the only path
         prog = {SITE + 4: decode(0xAA0103E9), SITE + 8: decode(0xD65F03C0)}
         self.assertEqual(scope['select_scratch'](SITE, prog, SITE + 0x40, 11), 9)
         # add x0, x9, #1 ; ret -> x9 is read first, so it is never chosen (another dead register may be)
         prog = {SITE + 4: decode(0x91000520), SITE + 8: decode(0xD65F03C0)}
+        self.assertNotEqual(scope['select_scratch'](SITE, prog, SITE + 0x40, 11), 9)
+        # ldr x9, [x9] reads x9 as its address: not a proof
+        prog = {SITE + 4: decode(0xF9400129), SITE + 8: decode(0xD65F03C0)}
+        self.assertNotEqual(scope['select_scratch'](SITE, prog, SITE + 0x40, 11), 9)
+        # read on one branch only: the intersection rejects it
+        prog = {SITE + 4: decode(0xB4000060), SITE + 8: decode(0x91000520), SITE + 12: decode(0xD65F03C0)}   # cbz x0, +0xc ; add x0, x9, #1 ; ret
         self.assertNotEqual(scope['select_scratch'](SITE, prog, SITE + 0x40, 11), 9)
         # an unrelated instruction gives no proof at all
         prog = {SITE + 4: decode(0x94000000), SITE + 8: decode(0xD65F03C0)}   # bl
