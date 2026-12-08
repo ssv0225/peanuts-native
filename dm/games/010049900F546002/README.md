@@ -44,6 +44,7 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 - [The Android swapchain is the window's, and the present copy scales](../../../docs/reference/rendering.md#the-android-swapchain-is-the-windows-and-the-present-copy-scales-guest-vulkan).
 - [A descriptor array read at a per-vertex index without NonUniform](../../../docs/reference/rendering.md#a-descriptor-array-read-at-a-per-vertex-index-without-nonuniform-guest-vulkan).
 - [An illegal Hagi layout decoration](../../../docs/reference/rendering.md#an-illegal-hagi-layout-decoration-arraystride-on-a-member-matrixstride-without-an-orientation-guest-vulkan).
+- [An x18 scratch spill overwrites a live stack temporary](../../../docs/reference/rewriter.md#an-x18-scratch-spill-overwrites-a-live-stack-temporary) (the pitch resampler's phase table; the audio crackle).
 - [Loading NROs with `ro::LoadModule`](../../../docs/reference/services.md#loading-nros-with-roloadmodule) (`.nrolz`).
 
 ## Packing
