@@ -35,6 +35,7 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 - **Swapchain:** Android gives 4 images where Sunshine asks for 2; the guest keeps its 2 proxy images and the host presents the Android image each acquire took ([more Android images than the guest asked for](../../../docs/reference/rendering.md#more-android-images-than-the-guest-asked-for-guest-vulkan)). The real swapchain is the window's (1920x1080), and the present blit scales the guest's 1280x720 into it ([the Android swapchain is the window's](../../../docs/reference/rendering.md#the-android-swapchain-is-the-windows-and-the-present-copy-scales-guest-vulkan)).
 - **Pause menu:** the launcher's pause page is an `nn::web` offline page, started hidden at boot and shown when the player suspends. The host answers it with `hle_web.c`'s stand-in (no Android web view yet), so the page closes at once instead of showing; the game itself keeps running.
 - **Input:** works with Android key events (`input keyevent 96` is A) and the connected controller; the file select and the first level are reachable.
+- **Cutscene transitions:** entering the first M graffiti froze on every run here while the music kept playing: the replacement movie that the event starts had 14 pictures and an end-of-stream output ready under one coalesced event, which the game takes as one output ([a completed video batch needs another output event](../../../docs/reference/movies.md#a-completed-video-batch-needs-another-output-event)). The host now re-arms the video output event after each acquired output.
 - **Open:** the pause menu page, and a run on the system driver (Adreno draws nothing: it lacks the placed memory maps).
 
 ## Found on this game
@@ -45,6 +46,7 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 - [A descriptor array read at a per-vertex index without NonUniform](../../../docs/reference/rendering.md#a-descriptor-array-read-at-a-per-vertex-index-without-nonuniform-guest-vulkan).
 - [An illegal Hagi layout decoration](../../../docs/reference/rendering.md#an-illegal-hagi-layout-decoration-arraystride-on-a-member-matrixstride-without-an-orientation-guest-vulkan).
 - [An x18 scratch spill overwrites a live stack temporary](../../../docs/reference/rewriter.md#an-x18-scratch-spill-overwrites-a-live-stack-temporary) (the pitch resampler's phase table; the audio crackle).
+- [A completed video batch needs another output event](../../../docs/reference/movies.md#a-completed-video-batch-needs-another-output-event) (the freeze entering the first M graffiti).
 - [Loading NROs with `ro::LoadModule`](../../../docs/reference/services.md#loading-nros-with-roloadmodule) (`.nrolz`).
 
 ## Packing
