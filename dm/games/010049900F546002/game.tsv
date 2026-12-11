@@ -23,7 +23,7 @@ guest_vulkan	b21e3733e11d6fcf1a8d57ce51bef4a5
 # The graffiti's looping video (data/video_replace/MarioSunshine/EX128x144_q0.mp4, 512x576 30 fps, one P and three B pictures) has no VUI
 # bitstream_restriction. Without a bound c2.qti.avc.decoder held its first output about 0.5 s behind the newest packet, while the
 # video-replace player sends one packet per picture; the frame loop then waited for each picture (13.8 fps around the graffiti).
-# The packets reorder by three pictures (its ctts): the bound gives the decoder enough. Too small a bound puts pictures out of order.
+# The packets reorder by three pictures (their ctts, all 20 replacement movies): the bound gives the decoder enough. Too small a bound puts pictures out of order.
 avc_reorder	3
 
 # ---- Versions ----
