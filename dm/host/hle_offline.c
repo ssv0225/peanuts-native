@@ -226,6 +226,7 @@ HLE_FORCE("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKN
     LOG("web::ShowOfflineHtmlPage (auto-accepted)");
     return RES_OK;
 }
+// The offline HTML page applet is hle_web.c's: Octopath Traveler 0 imports it, and Super Mario 3D All-Stars' Sunshine drives it as a session (a page from the game's HTML document NCA)
 
 // ---------- C interface (nnsocket* / nnssl*): offline as well. The arguments are all in registers and the host does not look at them ----------
 HLE_FORCE("nnsocketAccept", "offline (cut)", int, h_c_sk_Accept, void) { return -1; }
