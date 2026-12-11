@@ -207,11 +207,11 @@ static void ahead(void) {
     md_job(&d, MDJ_QUIT); pthread_join(d.wk, NULL);
     for (int i = 0; i < MD_NOUT; i++) free(d.out[i].frm);
 }
-// An acquisition re-arms only the generation it saw: a Flush / Reset between the acquisition and the insert bumps the generation and drops the queue,
-// so the late re-arm stays quiet, while the same generation with outputs left still arms.
+// An acquisition re-arms only the generation it saw: a Flush / Reset between the acquisition and the insert bumps the generation with the clear
+// (under dmu) and drops the queue after it, so the late re-arm stays quiet, while the same generation with outputs left still arms.
 static void rearm_guard(void) {
     mdec_t d = { .type = MD_TYPE_AVC, .started = 1, .nout = 4, .noutq = 2 };
-    pthread_mutex_init(&d.mu, NULL);
+    pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL);
     void *self[2] = { NULL, &d };
     d.outq[0] = 0; d.outq[1] = 1; d.out[0].used = d.out[1].used = 1; d.out[0].pts = 0; d.out[1].pts = 33333;
     int idx, left; int64_t pts; uint32_t flags;
@@ -219,15 +219,16 @@ static void rearm_guard(void) {
     assert(!h_movie_AcqOut(self, &idx, &pts, &flags, &left));   // one output left: arms the event
     assert(g_ndfq == 1 && g_dfq[0].d == &d && g_dfq[0].ev == 1 && d.noutq == 1);
     md_defer_drop(&d); assert(!g_ndfq);
-    md_event_gen_bump(&d);   // a Flush / Reset after the snapshot
+    md_event_gen_bump(&d);   // a Flush / Reset after the snapshot bumped the generation
     md_rearm_out(&d, gen);   // the late re-arm must see the new generation and stay quiet
     assert(!g_ndfq);
     md_rearm_out(&d, d.evgen);   // a current-generation re-arm still works
     assert(g_ndfq == 1 && g_dfq[0].d == &d && g_dfq[0].ev == 1);
-    md_defer_drop(&d);
+    md_reset(&d, 0);   // clear and bump under dmu, then drop: the queued event does not survive
+    assert(!g_ndfq && !d.noutq && !d.out[0].used && !d.out[1].used);
     d.started = 0; md_rearm_out(&d, d.evgen); assert(!g_ndfq);   // stopped: quiet
     d.started = 1; d.noutq = 0; md_rearm_out(&d, d.evgen); assert(!g_ndfq);   // nothing ready: quiet
-    pthread_mutex_destroy(&d.mu);
+    pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
 }
 // No output slots: submissions remain queued, so input ownership and the EOS commit can be checked independently of decode scheduling.
 static void terminal_inputs(void) {
@@ -316,7 +317,7 @@ int main(void) {
     drain(MD_NOUT_VIDEO); drain(2);
     puts("AVC end of stream: one output per event drains every picture, then a pictureless output carries the flag; an empty queue stays quiet");
     rearm_guard();
-    puts("movie output events: an acquisition re-arms only its generation; a Flush / Reset bump leaves the queue quiet");
+    puts("movie output events: an acquisition re-arms only its generation; a Flush / Reset clears and drops them");
     ahead();   // PEANUTS(upstream-candidate)
     puts("AVC ahead: pictures past the reorder depth leave with no packet waiting, none after end of stream");   // PEANUTS(upstream-candidate)
     terminal_inputs();
