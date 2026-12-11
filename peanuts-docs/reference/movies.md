@@ -111,6 +111,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Found on:** [AI: THE SOMNIUM FILES](../../dm/games/010089B00D09C000/README.md) (Unity 2017.4: the 6 s Spike Chunsoft logo `StreamingAssets/Movie/al_titel_cl_sc_1k_30.mp4`, H.264 High, before the title).
 - **Note:** the audio decoder was never affected: AAC has no reorder queue.
 
+### A completed video batch needs another output event
+
+- **Symptom:** the game freezes when it enters a cutscene (Super Mario Sunshine's first M graffiti), the last picture stays on screen while the music continues, and the log has no red line and no underrun. Hagi waits for a frame of the replacement movie (`EX128x144_q0.mp4`, frame 286) with 14 pictures plus an end-of-stream output ready in the host.
+- **Cause:** the host announces ready video outputs with deferred events, and those events coalesce per decoder. Hagi takes one output per auto-cleared event. An AVC end-of-stream drain can queue several pictures while they become one notification, and once the client takes that one output there is no further input to trigger another notification, so the rest stay queued for good.
+- **Fix:** after a successful video output acquisition, `h_movie_AcqOut` queues the output event again when more outputs are ready (`md_pump_ev` in `hle_movie.c`). Decoded pictures, times, packet order and end-of-stream flags are unchanged.
+- **Found on:** [Super Mario Sunshine](../../dm/games/010049900F546002/README.md) (1.1.4); [issue #2990](https://github.com/seedds/nxnative/issues/2990) has the reporter's Mac diagnosis and the upstream fix.
+- **Check:** `t_movie_avc`'s synthetic drain takes one output per event through every picture and the pictureless end-of-stream output, and checks that an empty or stopped queue schedules nothing.
+
 ### H.264 loops retain presentation order when timestamps restart
 
 - **Symptom:** a looping tutorial loses B-frame presentation order after the first loop, without a `Flush` or end-of-stream packet.
