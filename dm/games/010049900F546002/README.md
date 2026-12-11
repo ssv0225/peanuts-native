@@ -25,6 +25,7 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 | `patches.py` cut at `main+0x151214` and `main+0x151398` | [`patches.py`](patches.py) | Hagi's coroutine stack region 1 GB → 64 MB, so both regions fit the alias region |
 | `launch_param lang8 f32:0.5 f32:1` | `game.tsv` | the 16 bytes the launcher passes to Sunshine; a direct run gets the same |
 | `op_mode handheld` | `game.tsv` | Hagi maps the Wii pointer to the touch screen in handheld mode |
+| `avc_reorder 3` | `game.tsv` | the graffiti's 512x576 video has no reorder bound; MediaCodec held the level's DPB and the video-replace player ran the frame loop at 13.8 fps ([a decoder keeping the whole DPB](../../../docs/reference/movies.md#h264-pictures-held-back-one-picture-a-packet-and-a-decoder-keeping-the-whole-dpb-android)) |
 
 ## Android bring-up
 
@@ -36,6 +37,7 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 - **Pause menu:** the launcher's pause page is an `nn::web` offline page, started hidden at boot and shown when the player suspends. The host answers it with `hle_web.c`'s stand-in (no Android web view yet), so the page closes at once instead of showing; the game itself keeps running.
 - **Input:** works with Android key events (`input keyevent 96` is A) and the connected controller; the file select and the first level are reachable.
 - **Cutscene transitions:** entering the first M graffiti froze on every run here while the music kept playing: the replacement movie that the event starts had 14 pictures and an end-of-stream output ready under one coalesced event, which the game takes as one output ([a completed video batch needs another output event](../../../docs/reference/movies.md#a-completed-video-batch-needs-another-output-event)). The host now re-arms the video output event after each acquired output.
+- **Movies:** the replacement videos decode through `subsdk0` and the host's MediaCodec path. Around the graffiti the game ran at 13.8 fps: its looping 512x576 video (`EX128x144_q0.mp4`, 30 fps) has no VUI `bitstream_restriction`, `c2.qti.avc.decoder` kept the level's whole DPB, and the video-replace player sends one packet per picture, so the frame loop waited for each one ([a decoder keeping the whole DPB](../../../docs/reference/movies.md#h264-pictures-held-back-one-picture-a-packet-and-a-decoder-keeping-the-whole-dpb-android)). `avc_reorder 3`, the stream's own reordering, gives the bound; 29.5 fps there.
 - **Open:** the pause menu page, and a run on the system driver (Adreno draws nothing: it lacks the placed memory maps).
 
 ## Found on this game
@@ -47,6 +49,7 @@ What the survey reports (`010049900F546002_survey/survey.md`):
 - [An illegal Hagi layout decoration](../../../docs/reference/rendering.md#an-illegal-hagi-layout-decoration-arraystride-on-a-member-matrixstride-without-an-orientation-guest-vulkan).
 - [An x18 scratch spill overwrites a live stack temporary](../../../docs/reference/rewriter.md#an-x18-scratch-spill-overwrites-a-live-stack-temporary) (the pitch resampler's phase table; the audio crackle).
 - [A completed video batch needs another output event](../../../docs/reference/movies.md#a-completed-video-batch-needs-another-output-event) (the freeze entering the first M graffiti).
+- [H.264 pictures held back: one picture a packet, and a decoder keeping the whole DPB](../../../docs/reference/movies.md#h264-pictures-held-back-one-picture-a-packet-and-a-decoder-keeping-the-whole-dpb-android) (`avc_reorder 3`; the graffiti video's 13.8 fps).
 - [Loading NROs with `ro::LoadModule`](../../../docs/reference/services.md#loading-nros-with-roloadmodule) (`.nrolz`).
 
 ## Packing
