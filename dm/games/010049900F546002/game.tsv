@@ -47,9 +47,10 @@ app_pool	0x50000000
 sys_resource	0x800000
 
 # ---- Launch ----
-# The launcher starts each game with a 16-byte parameter: the language code and two volumes (0.5 and 1 for Sunshine), which a direct run also gets
+# Intended fallback encoding for a direct run: the language code and two volumes (0.5 and 1 for Sunshine). Declaration only until direct-launch encoding
+# is implemented; the collection menu passes the game's real 16 bytes through oe::ExecuteProgram
 launch_param	lang8 f32:0.5 f32:1
 
 # ---- Shader split ----
 shader_groups	/data/=data /MarioSunshine/=mariosunshine /.nrr/=nrr
-shader_note	Super Mario Sunshine (Super Mario 3D All-Stars) shaders; guest Vulkan, no NVN split
+shader_note	Super Mario Sunshine (Super Mario 3D All-Stars) has no NVN shaders: its shaders are Hagi's own SPIR-V and go through guest Vulkan
