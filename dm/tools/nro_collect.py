@@ -7,10 +7,11 @@ An online SDK (ONLINE_SDKS: Epic Online Services, by its export EOS_Platform_Cre
 The game passes nn::ro::LoadModule the NRO's bytes; the host finds the rewritten copy by that SHA-256 (hle_ro.c), so the names here are only labels: nro<index> in hash order.
 Where: a loose file whose bytes at +0x10 are NRO0 (Hades and Hades II ship their EOS SDK so); the .nro files among the current files of an archive with an index (Super Smash Bros. Ultimate's data.arc,
 read by dm/gfx/tools/smash_arc.py: 98 NROs, while the NRRs of every older release also register 666 superseded copies the archive still holds, which are left out); else a scan of the
-other RomFS files for stored NROs and zstd frames that inflate to one (on data.arc: all 764 registered hashes in 7 minutes). Also the NROs a boot stub in the ExeFS beside the
-RomFS packs into its own data segment (dm/tools/boot_nro.py: Mario Tennis Fever's main), kept like any other only when an NRR registers its SHA-256. --exefs names that
-ExeFS when it is not the one beside the RomFS (an update without its own RomFS: pack_android.py). DM_NRO_COLLECT_J=1 scans in this process, without a pool (the phone's
-packer must not fork)."""
+other RomFS files for stored NROs and zstd frames that inflate to one (on data.arc: all 764 registered hashes in 7 minutes); NERD's Hagi .nrolz files (an NRO compressed with
+LZ4: the uncompressed size as a big-endian u32, then one LZ4 block, which Hagi unpacks and loads: Super Mario 3D All-Stars' Super Mario Sunshine). Also the NROs a boot stub in
+the ExeFS beside the RomFS packs into its own data segment (dm/tools/boot_nro.py: Mario Tennis Fever's main), kept like any other only when an NRR registers its SHA-256.
+--exefs names that ExeFS when it is not the one beside the RomFS (an update without its own RomFS: pack_android.py). DM_NRO_COLLECT_J=1 scans in this process, without a pool
+(the phone's packer must not fork)."""
 import contextlib, hashlib, struct, sys
 from multiprocessing import Pool
 from romfs import os, open, mmap
@@ -50,6 +51,27 @@ def frame(mm, p, zstd):
     while not dec.eof and q < len(mm) and q - p < (1 << 30):
         parts.append(dec.decompress(mm[q:q + (8 << 20)])); q += 8 << 20
     return b''.join(parts)
+
+
+def nrolz_nro(path):
+    """NERD's Hagi .nrolz: a big-endian u32 uncompressed size, then one LZ4 block. The NRO's bytes, or None when the file is not one. Uses the lz4 module patch_nso.py
+    already needs (the env python has it); a missing one is reported as not an NRO, not a crash, so a RomFS without .nrolz files never imports it."""
+    try:
+        import lz4.block
+    except ImportError:
+        print(f'[RED] {path}: an .nrolz file needs the lz4 module (pip install lz4): not unpacked')
+        return None
+    with open(path, 'rb') as f:
+        raw = f.read(4)
+        if len(raw) < 4: return None
+        n = int.from_bytes(raw, 'big')
+        if not (0x40 < n < 1 << 30): return None
+        body = f.read()
+    try:
+        body = lz4.block.decompress(body, uncompressed_size=n)
+    except Exception:
+        return None
+    return body if nro_size(body) else None
 
 
 def scan(job):
@@ -134,6 +156,12 @@ def main():
             if nro_size(head) == sz:
                 body = open(p, 'rb').read(); h = hashlib.sha256(body).digest()
                 if h in want: found[h] = (os.path.relpath(p, romfs), 'loose', body)
+            elif f.endswith('.nrolz'):   # NERD's Hagi: an LZ4 block behind its big-endian uncompressed size (Super Mario Sunshine)
+                body = nrolz_nro(p)
+                if body is None: print(f'[RED] {os.path.relpath(p, romfs)}: an .nrolz file that does not unpack to an NRO')
+                else:
+                    h = hashlib.sha256(body).digest()
+                    if h in want: found[h] = (os.path.relpath(p, romfs), 'nrolz', body)
             elif head[:8] == smash_arc.MAGIC:
                 # an archive with an index (Super Smash Bros. Ultimate's data.arc): the .nro files among its current files. Its superseded copies, which every older release's NRR still
                 # registers (764 hashes in 14 NRRs, 98 current), are never loaded and are left out

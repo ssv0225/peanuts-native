@@ -76,6 +76,9 @@ ANativeWindow *vka_guest_acquire_window(uint64_t *epoch) {
     *epoch = g_guest_window.epoch;
     ANativeWindow *w = !g_thread_up && g_win_new && guest_window_enter(&g_guest_window, *epoch) ? g_win_new : NULL;
     if (w) ANativeWindow_acquire(w);
+    else { static int told; if (told++ < 6) VLOG("guest window not available: present thread %d, window %p, available %d, epoch %llu (asked %llu), users %u",
+                                                 g_thread_up, (void *)g_win_new, g_guest_window.available, (unsigned long long)g_guest_window.epoch,
+                                                 (unsigned long long)*epoch, g_guest_window.users); }
     pthread_mutex_unlock(&g_pmu);
     return w;
 }
