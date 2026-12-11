@@ -19,6 +19,13 @@ op_mode	handheld
 # guest_vulkan <main build>: the guest's own Vulkan calls go to the phone's loader/driver; no NVN shader library
 guest_vulkan	b21e3733e11d6fcf1a8d57ce51bef4a5
 
+# ---- Movies ----
+# The graffiti's looping video (data/video_replace/MarioSunshine/EX128x144_q0.mp4, 512x576 30 fps, one P and three B pictures) has no VUI
+# bitstream_restriction. Without a bound c2.qti.avc.decoder held its first output about 0.5 s behind the newest packet, while the
+# video-replace player sends one packet per picture; the frame loop then waited for each picture (13.8 fps around the graffiti).
+# The packets reorder by three pictures (its ctts): the bound gives the decoder enough. Too small a bound puts pictures out of order.
+avc_reorder	3
+
 # ---- Versions ----
 build	v393216	1.1.4	main=b21e3733e11d6fcf1a8d57ce51bef4a5	subsdk0=3b1090649ca17ee83e29f43600b63be5	sdk=cdb385c299fdba2786299ea08a86ca25
 package	v393216
