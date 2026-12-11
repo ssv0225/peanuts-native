@@ -157,7 +157,7 @@ SWITCH_BINDING = [
     ('avc_low_latency', 'on', {'what': 'MediaCodec low latency for H.264 movies in decode order', 'now': 'game', 'goal': 'host', 'purpose': 'runtime',   # PEANUTS
      'why': "c2.qti.avc.decoder keeps the last pictures of such a stream until end of stream, which this game never sends: low latency for every game once it is checked on the other games' movies"}),
     ('avc_reorder', '', {'what': "MediaCodec's SPS for H.264 movies given a reorder bound (max_num_reorder_frames)", 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',   # PEANUTS
-     'why': "an SPS without bitstream_restriction lets the decoder keep the level's whole DPB (6 pictures, 100 ms on c2.qti.avc.decoder) before its first picture, and the movie's player shows late pictures in bursts: the host could measure each stream's reordering from its packet times and give that bound for every game"}),
+     'why': "an SPS without bitstream_restriction lets the decoder keep the level's whole DPB before its first picture, so a player that shows each picture in the frame it waits for follows the decoder; the host could measure each stream's reordering from its packet times and give that bound for every game"}),
     ('movie_nv12_colorspace', '', {'what': 'per-game nv12-colorspace override for movie decoders (1..5)', 'now': 'game', 'goal': 'game', 'purpose': 'rendering',   # PEANUTS
      'why': "for games whose movie shader expects a fixed nv12-colorspace (e.g. 2 for Devil May Cry 3 SE) even when the H.264 stream has no VUI"}),
     ('av1_decoder', '', {'what': 'frame-parallel dav1d for AV1 movies', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate',
