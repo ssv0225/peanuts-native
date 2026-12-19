@@ -233,7 +233,7 @@ class Layout(Base):
         flat = packages()
         self.run_layout('--apply')
         self.assertEqual(packages(), flat)
-        self.assertEqual([p[3] for p in flat], [[b'exefs', b'romfs']] * 2 + [[b'romfs']])
+        self.assertEqual([p[3] for p in flat], [[b'exefs', b'romfs']] * 3 + [[b'romfs']])   # PEANUTS: program 0's base and update, program 1's update (multi-program), the add-on
 
 
 class Pack(Base):

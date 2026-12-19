@@ -750,9 +750,39 @@ public final class PackService extends Service {
         Job j = job;
         worker = null;
         publish(j, true);
+        // PEANUTS: the next program of a multi-program .nup (NUP.md, Programs), built after the game's own, while the service is still in the foreground
+        Job next = nextProgram(j);
+        if (next != null) {
+            stepLog(j, "done; program " + next.program() + " (" + next.titleId() + ") of the same game files is built next");
+            startForegroundService(new Intent(this, PackService.class).setAction(ACTION_START).putExtra(EXTRA_JOB, next.file.getPath()));
+            return;
+        }
         stopForeground(STOP_FOREGROUND_DETACH);
         if (j != null) nm.notify(NOTE, note(j));
         stopSelf();
+    }
+
+    /**
+     * PEANUTS: after a done job of a .nup, a job for its next program (n 1-15, after the job's own) this app has a profile for: saved and remembered (the
+     * screen follows it). null when there is none, for a modded build, or when the job did not finish
+     */
+    private Job nextProgram(Job j) {
+        if (j == null || !"done".equals(j.state()) || !j.modArgs().isEmpty() || !Nup.isNup(j.dump())) return null;
+        try {
+            Nup n = Nup.open(j.dump());
+            for (int q = j.program() + 1; q < 16; q++) {
+                if (n.newestOf(q) == null) continue;
+                DumpCheck.Result r = DumpCheck.checkProgram(j.dump(), q, true);
+                if (!r.ok()) { stepLog(j, "program " + q + " is not built: " + r.error); continue; }
+                Job next = Job.createProgram(r, q, AppStorage.pack(this, r.titleId));
+                next.save();
+                Job.remember(this, next.file);
+                return next;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "next program: " + e.getMessage());
+        }
+        return null;
     }
 
     // PEANUTS begin: the full check of the shaders a build kept (dev.peanuts.build.ReuseCheck, dm/peanuts/reuse/shader_reuse.py full_check, issue #120)
@@ -1069,7 +1099,7 @@ public final class PackService extends Service {
         if (s.equals("identify")) {
             File nxKeys = dev.peanuts.PeanutsPrefs.keysFile(this);   // PEANUTS: direct NSP RomfsCheck needs prod.keys path
             if (nxKeys.isFile()) dev.peanuts.build.NspDirect.setKeysPath(nxKeys.getPath());   // PEANUTS
-            DumpCheck.Result r = DumpCheck.check(j.dump(), false, j.tryAnyway());
+            DumpCheck.Result r = j.program() > 0 ? DumpCheck.checkProgram(j.dump(), j.program(), false) : DumpCheck.check(j.dump(), false, j.tryAnyway());   // PEANUTS: program n
             if (!r.ok()) {
                 failure = new PrepareText.Failure(r.error, r.detail, r.otherBuild ? PrepareText.FIX_ANYWAY : PrepareText.FIX_RETRY);
                 return r.error;
@@ -1090,6 +1120,7 @@ public final class PackService extends Service {
         // The update's RomFS and main: folders of the dump, or (a .nup) <file>.nup:update/<version>/romfs and …/exefs/main (base/… for version 0), which the
         // tools take where they take the folders (android/NUP.md "Naming a package"); the dump itself goes to pack_android.py as it is, folder or .nup
         String upRomfs = DumpCheck.versionPath(dump, j.version(), "romfs"), upMain = DumpCheck.versionPath(dump, j.version(), "exefs/main");
+        if (j.program() > 0) { upRomfs = DumpCheck.programPath(dump, j.program(), "romfs"); upMain = DumpCheck.programPath(dump, j.program(), "exefs/main"); }   // PEANUTS: program n's packages
         File split = new File(od, "split"), splitTmp = new File(od, "split.tmp"), splitScan = j.splitScan(this), xlate = j.results(this), lib = new File(od, "lib");
         String tool;
         String[] argv;
@@ -1108,6 +1139,7 @@ public final class PackService extends Service {
             case "rewrite":
                 tool = "scripts/pack_android.py";
                 argv = new String[] {dump.getPath(), "--version", v, "--out", pack.getPath(), "--code-only", "-j", "1", "--in-process"};
+                if (j.program() > 0) { argv = java.util.Arrays.copyOf(argv, argv.length + 2); argv[argv.length - 2] = "--program"; argv[argv.length - 1] = String.valueOf(j.program()); }   // PEANUTS
                 // PEANUTS begin: a modded variant build's extra argv (--modules/--mod-exefs/--mod-patches), carried on the job as mod_args
                 // (Job.modArgs, dev.peanuts.build.ModdedBuild/Prepare.runModded). Empty for a normal job, so this never changes an unmodded argv.
                 String modArgs = j.modArgs();
@@ -1221,6 +1253,7 @@ public final class PackService extends Service {
                 tool = "scripts/pack_android.py";
                 argv = new String[] {dump.getPath(), "--version", v, "--out", pack.getPath(), "--shader-cache", j.shaderCache().getPath(), "--keep-code", "-j", "1", "--in-process",
                         "--made-by", "app " + BuildConfig.VERSION_NAME};   // the pack's own marker: the launcher updates its code by itself when only the tools change (Ondevice.ownPack)
+                if (j.program() > 0) { argv = java.util.Arrays.copyOf(argv, argv.length + 2); argv[argv.length - 2] = "--program"; argv[argv.length - 1] = String.valueOf(j.program()); }   // PEANUTS
                 // PEANUTS begin: a build with code mods packs with the same extra argv as its rewrite step (Job.modArgs): pack.tsv's modules row is then the
                 // variant's (the host loads the modules that row names, main.c pack_modules), where it listed the game's own and the added module of
                 // Luminescent Platinum for Pokemon Brilliant Diamond (subsdk1, rewritten and in the pack) was never loaded. --keep-code rewrites nothing

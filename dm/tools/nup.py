@@ -34,7 +34,7 @@ KINDS = {BASE: 'base', UPDATE: 'update', ADDON: 'addon', 3: 'addon_update', 4: '
 RAW, ZSTD = 0, 1
 SMALL = 64 << 20   # a zstd file up to this size is decompressed into memory at its first read; a larger one is streamed
 PEEK = 1 << 20     # a read that ends within this many bytes of a file's start, and before its end, decompresses only up to the read's end (_Zstd._prefix)
-SELECTOR = re.compile(r'(base|update/[0-9]+|addon/[0-9a-fA-F]{16})(?:/(.*))?', re.S)
+SELECTOR = re.compile(r'((?:program/(?:[1-9]|1[0-5])/)?(?:base|update/[0-9]+)|addon/[0-9a-fA-F]{16})(?:/(.*))?', re.S)   # PEANUTS: program/<n>/ (android/NUP.md, Programs)
 
 
 class Error(ValueError): pass
@@ -107,8 +107,16 @@ class Package:
         self.index, self.title_id, self.root, self.exefs, self.romfs, self.version, self.kind, self.flags = i, title_id, root, exefs, romfs, version, kind, flags
 
     @property
+    def program(self):
+        """PEANUTS: the program index of a base or update package (its title ID's low nibble: a multi-program application's program N is title ID + N), 0 else.
+        The file's own program, the lowest among its base and update packages, is 0: a .nup of one program alone (nximport_cli nup --program n) reads as a game"""
+        n = self.title_id & 0xF
+        return n if self.kind in (BASE, UPDATE) and n != getattr(self, 'own', 0) else 0
+
+    @property
     def selector(self):
-        return 'base' if self.kind == BASE else f'update/{self.version}' if self.kind == UPDATE else f'addon/{self.title_id:016x}' if self.kind == ADDON else None
+        own = 'base' if self.kind == BASE else f'update/{self.version}' if self.kind == UPDATE else f'addon/{self.title_id:016x}' if self.kind == ADDON else None
+        return f'program/{self.program}/{own}' if own and self.program else own
 
     def __repr__(self): return f'<{KINDS.get(self.kind, self.kind)} {self.title_id:016X} v{self.version}>'
 
@@ -163,7 +171,10 @@ class Nup:
             if root >= nd or any(d != NONE and d >= nd for d in (exe, rom)): raise Error(f'{path}: package {i} names a directory out of range')
             if moff and (moff < toc_off + toc_size or moff + msize > fsize): raise Error(f'{path}: package {i} meta block out of bounds')
             self.packages.append(Package(i, tid, root, exe, rom, ver, kind, pflags))
-        if sum(p.kind == BASE for p in self.packages) > 1: raise Error(f'{path}: more than one base package')
+        own = min((p.title_id & 0xF for p in self.packages if p.kind in (BASE, UPDATE)), default=0)   # PEANUTS: the file's own program (Package.program)
+        for p in self.packages: p.own = own
+        bases = [p.program for p in self.packages if p.kind == BASE]
+        if len(bases) != len(set(bases)): raise Error(f'{path}: more than one base package' + (' of one program' if len(set(bases)) > 1 else ''))
         self._check_dirs(); self._check_files(); self._check_tree()
 
     # ---- checks (SPEC §6.1) ----
@@ -237,20 +248,29 @@ class Nup:
     # ---- packages ----
     def default(self):
         """The package a bare `<file>.nup` names: the highest-version update, else the base"""
-        ups = [p for p in self.packages if p.kind == UPDATE]
+        return self.default_of(0)
+
+    def default_of(self, program):
+        """PEANUTS: program N's default package (its highest-version update, else its base)"""
+        ups = [p for p in self.packages if p.kind == UPDATE and p.program == program]
         if ups: return max(ups, key=lambda p: p.version)
-        base = [p for p in self.packages if p.kind == BASE]
-        if not base: raise Error(f'{self.path}: no update and no base package')
+        base = [p for p in self.packages if p.kind == BASE and p.program == program]
+        if not base: raise Error(f'{self.path}: no update and no base package' + (f' of program {program}' if program else ''))
         return base[0]
 
+    def programs(self):
+        """PEANUTS: the program indexes other than 0 the container has packages of, sorted"""
+        return sorted({p.program for p in self.packages if p.program})
+
     def select(self, selector):
-        """The package of a selector (`base`, `update/<version>`, `addon/<title id>`; None or '' = default())"""
+        """The package of a selector (`base`, `update/<version>`, `addon/<title id>`, `program/<n>/base`, `program/<n>/update/<version>`; None or '' = default())"""
         if not selector: return self.default()
-        m = re.fullmatch(r'base|update/([0-9]+)|addon/([0-9a-fA-F]{16})', selector)
-        if not m: raise Error(f'{selector!r} is not a package selector (base, update/<version>, addon/<16 hex digits>)')
-        if selector == 'base': hits = [p for p in self.packages if p.kind == BASE]
-        elif m.group(1) is not None: hits = [p for p in self.packages if p.kind == UPDATE and p.version == int(m.group(1))]
-        else: hits = [p for p in self.packages if p.kind == ADDON and p.title_id == int(m.group(2), 16)]
+        m = re.fullmatch(r'(?:program/([1-9]|1[0-5])/)?(?:(base)|update/([0-9]+))|addon/([0-9a-fA-F]{16})', selector)
+        if not m: raise Error(f'{selector!r} is not a package selector (base, update/<version>, addon/<16 hex digits>, program/<n>/base, program/<n>/update/<version>)')
+        prog = int(m.group(1) or 0)
+        if m.group(2): hits = [p for p in self.packages if p.kind == BASE and p.program == prog]
+        elif m.group(3) is not None: hits = [p for p in self.packages if p.kind == UPDATE and p.program == prog and p.version == int(m.group(3))]
+        else: hits = [p for p in self.packages if p.kind == ADDON and p.title_id == int(m.group(4), 16)]
         if not hits:
             raise Error(f'{self.path}: no package {selector} (has: {", ".join(p.selector for p in self.packages if p.selector) or "none"})')
         if len(hits) > 1: raise Error(f'{self.path}: {len(hits)} packages {selector}')
@@ -259,14 +279,18 @@ class Nup:
     # ---- the tree ----
     def children(self, k):
         """[(name str, node)] of a directory node, sorted by name bytes"""
-        if k == '':
-            base = [p for p in self.packages if p.kind == BASE]
-            return ([('addon', 'addon')] if any(p.kind == ADDON for p in self.packages) else []) + ([('base', ('pkg', base[0].index))] if base else []) + \
-                   ([('update', 'update')] if any(p.kind == UPDATE for p in self.packages) else [])
-        if k in ('update', 'addon'):
-            ps = [p for p in self.packages if p.kind == (UPDATE if k == 'update' else ADDON)]
-            return sorted(((p.selector.split('/')[1], ('pkg', p.index)) for p in ps), key=lambda c: c[0].encode())
-        if isinstance(k, tuple):
+        if k == '' or (isinstance(k, tuple) and k[0] == 'prog'):   # PEANUTS: ('prog', n) is program n's folder, as the root is program 0's
+            q = k[1] if k else 0
+            base = [p for p in self.packages if p.kind == BASE and p.program == q]
+            return ([('addon', 'addon')] if not q and any(p.kind == ADDON for p in self.packages) else []) + ([('base', ('pkg', base[0].index))] if base else []) + \
+                   ([('program', 'program')] if not q and self.programs() else []) + \
+                   ([('update', ('upd', q) if q else 'update')] if any(p.kind == UPDATE and p.program == q for p in self.packages) else [])
+        if k == 'program': return [(str(q), ('prog', q)) for q in sorted(self.programs(), key=lambda q: str(q).encode())]
+        if k in ('update', 'addon') or (isinstance(k, tuple) and k[0] == 'upd'):
+            q = k[1] if isinstance(k, tuple) else 0
+            ps = [p for p in self.packages if p.kind == (ADDON if k == 'addon' else UPDATE) and p.program == q]
+            return sorted(((p.selector.split('/')[-1], ('pkg', p.index)) for p in ps), key=lambda c: c[0].encode())
+        if isinstance(k, tuple) and k[0] == 'pkg':
             p = self.packages[k[1]]
             own = {'exefs': p.exefs, 'romfs': p.romfs}   # resolved through the record fields (SPEC §3.1.3), the root's other folders as they are
             kids = {os.fsdecode(self.name(c)): c for c in self._dir_kids(p.root)}
@@ -305,7 +329,7 @@ class Nup:
         m = SELECTOR.fullmatch(rest)
         if not m:
             k = self.find(rest)   # a virtual folder ('update', 'addon') or a mistyped selector
-            if isinstance(k, str): return k
+            if not isinstance(k, int): return k   # PEANUTS: or a program's folder
             raise FileNotFoundError(errno.ENOENT, 'not a package selector', f'{self.path}:{rest}')
         try: p = self.select(m.group(1))
         except Error as e: raise FileNotFoundError(errno.ENOENT, str(e), f'{self.path}:{rest}') from None   # a path naming no package is missing, as a missing folder is

@@ -46,6 +46,8 @@ The second line writes the title's icon beside the `.nup`, under the same name w
 
 `peanuts_build.py <files> --dry-run` builds `nximport_cli` first if it is missing, then stops at the profile check.
 
+**A collection whose games are programs of their own.** `nximport_cli --keys <prod.keys> probe <base .nsp>` prints a `programs` line when the title has more than one program (Super Mario 3D All-Stars: `0 1 2 3`, the launcher and three games; Hotline Miami Collection: `0 1 2`, a picker and two games). `nximport_cli nup` writes every program into one `.nup` as `program/<n>/` packages beside program 0's; `nup --program <n>` writes program n alone. Give each game its own profile under its program ID (the application's ID with `n` in the low byte, as `main.npdm` says) and pack it with `scripts/pack_android.py <file>.nup --program <n>`: each is then a pack of its own from the same package. Ordinary Android packing refuses an AArch32 program (`main.npdm`'s 64-bit instruction flag clear), which needs its own AArch32 path. [01, multi-program updates](../../docs/agents/01-extract.md), [NUP.md](../../android/NUP.md#programs).
+
 ## 2. A dump folder and the survey
 
 The survey and the shader split read a dump folder, not a `.nup`:

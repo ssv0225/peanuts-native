@@ -11,8 +11,8 @@ import java.util.Map;
  * A game's edition: a dump folder that also holds program 1 (a Switch 2 Edition: Super Mario Bros. Wonder's 040015100B514001 beside 010015100B514000, at
  * updates/&lt;v&gt;/program/1/ in the console's layout, DumpLayout.programDir) plays either program from one card. The card keeps the application's title ID; the
  * switch (per application, the game page) picks program 1, which has its own profile, host (libnxhost_&lt;its ID&gt;.so) and pack (pack_android.py --program 1),
- * while the save stays the application's, as on the console (GameActivity save_id). Program 1 is offered only when this APK has its profile. A .nup holds
- * program 0 only, so its card has no switch. A dump whose game this APK does not run but whose program 1 it does gets a card of program 1 itself
+ * while the save stays the application's, as on the console (GameActivity save_id). Program 1 is offered only when this APK has its profile. This edition
+ * switch reads a dump folder only, so a .nup card has no switch. A dump whose game this APK does not run but whose program 1 it does gets a card of program 1 itself
  * (Pack.playableIdOf), which has no switch either: there is nothing to switch to.
  */
 final class Edition {

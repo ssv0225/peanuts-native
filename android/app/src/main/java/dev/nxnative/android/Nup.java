@@ -25,8 +25,9 @@ import java.util.regex.Pattern;
  * is streamed through the hash, not kept) and keeps the package records; a package's tree (exefs/main, main.npdm, whether romfs/ has files) is then read from the
  * TOC by position. Files are read whole or by their first bytes, raw or zstd (Zstd); a whole read is checked against the file's SHA-256.
  * <p>
- * Naming (NUP.md "Naming a package"): {@code <file>.nup:<selector>[/<path>]}, split at the last ".nup:", with the selector {@code base}, {@code update/<version>}
- * or {@code addon/<16 hex digits>}. {@link #parse} reads one, {@link #spec} writes one. No Android classes: the JVM test runs it on the Mac.
+ * Naming (NUP.md "Naming a package"): {@code <file>.nup:<selector>[/<path>]}, split at the last ".nup:", with the selector {@code base}, {@code update/<version>},
+ * {@code addon/<16 hex digits>} or {@code program/<n>/base} / {@code program/<n>/update/<version>} (NUP.md, Programs). {@link #parse} reads one, {@link #spec} writes one.
+ * No Android classes: the JVM test runs it on the Mac.
  * <p>
  * Reading goes through a {@link Source}: a plain file, or, for a .nup the user picked with the system file picker (no path the app may open without All files
  * access: PickedNup), a descriptor from the {@link #opener} the app installs. Such a file has a stand-in path in app storage that names it wherever a path
@@ -66,11 +67,16 @@ final class Nup {
             this.flags = flags;
         }
 
-        /** This package's selector: base, update/&lt;version&gt;, addon/&lt;title ID, lower case&gt; (null for another kind) */
+        /** PEANUTS: the program of a base or update package: its title ID's low nibble (program N of a multi-program application is title ID + N; NUP.md, Programs) */
+        int own;   // PEANUTS: the file's own program, the lowest among its base and update packages (open): a .nup of one program alone reads as a game
+        int program() { int n = (int) (titleId & 0xF); return (kind == BASE || kind == UPDATE) && n != own ? n : 0; }
+
+        /** This package's selector: base, update/&lt;version&gt;, addon/&lt;title ID, lower case&gt;, program/&lt;n&gt;/ before another program's (null for another kind) */
         String selector() {
+            String pre = program() > 0 ? "program/" + program() + "/" : "";
             switch (kind) {
-                case BASE: return "base";
-                case UPDATE: return "update/" + version;
+                case BASE: return pre + "base";
+                case UPDATE: return pre + "update/" + version;
                 case ADDON: return "addon/" + String.format(Locale.ROOT, "%016x", titleId);
                 default: return null;
             }
@@ -192,7 +198,7 @@ final class Nup {
 
     // ---- Naming ----
 
-    private static final Pattern SEL = Pattern.compile("(base|update/[0-9]+|addon/[0-9a-fA-F]{16})(/.*)?");
+    private static final Pattern SEL = Pattern.compile("((?:program/(?:[1-9]|1[0-5])/)?(?:base|update/[0-9]+)|addon/[0-9a-fA-F]{16})(/.*)?");   // PEANUTS: program/<n>/
 
     /** A parsed name: the .nup's path, its selector (null: none, the default package) and the path after it ("" when none; no leading '/') */
     static final class Ref {
@@ -211,10 +217,10 @@ final class Nup {
         String path = spec.substring(0, k + EXT.length()), rest = spec.substring(k + EXT.length() + 1);
         if (rest.isEmpty()) return new Ref(path, null, "");
         Matcher m = SEL.matcher(rest);
-        if (!m.matches()) throw new IllegalArgumentException("not a package of a .nup: \"" + rest + "\" (base, update/<version> or addon/<16 hex digits>)");
+        if (!m.matches()) throw new IllegalArgumentException("not a package of a .nup: \"" + rest + "\" (base, update/<version>, addon/<16 hex digits>, program/<n>/base or program/<n>/update/<version>)");
         String sel = m.group(1);
         if (sel.startsWith("addon/")) sel = sel.toLowerCase(Locale.ROOT);
-        if (sel.startsWith("update/")) sel = "update/" + Long.parseLong(sel.substring(7));   // no leading zeros
+        { int u = sel.indexOf("update/"); if (u >= 0) sel = sel.substring(0, u) + "update/" + Long.parseLong(sel.substring(u + 7)); }   // no leading zeros
         String sub = m.group(2) == null ? "" : m.group(2).substring(1);
         while (sub.endsWith("/")) sub = sub.substring(0, sub.length() - 1);
         return new Ref(path, sel, sub);
@@ -309,7 +315,6 @@ final class Nup {
             if (dirs > tocSize / 0x18 || files > tocSize / 0x50 || kidsEnd > tocSize || poolOff < kidsEnd || poolOff + poolSize > tocSize)
                 throw new IOException(f.getName() + ": the TOC's tables do not fit in it");
             List<Pkg> pk = new ArrayList<>();
-            int bases = 0;
             for (int i = 0; i < pkgCount; i++) {
                 int o = 0x30 + 0x40 * i;
                 int kind = head[o + 0x18] & 0xff;
@@ -320,10 +325,17 @@ final class Nup {
                 if (p.rootDir == NONE) throw new IOException(f.getName() + ": package " + i + " has no root");
                 long mo = u64(head, o + 0x20), ms = u32(head, o + 0x28);
                 if (mo != 0 && ms != 0 && ms <= META_MAX && mo + ms <= len) { p.metaOffset = mo; p.metaSize = ms; }   // a block that doesn't fit is just ignored, it's only used for display
-                if (kind == BASE) bases++;
                 pk.add(p);
             }
-            if (bases > 1) throw new IOException(f.getName() + " has " + bases + " base packages");
+            int own = 15;   // PEANUTS: the file's own program (Pkg.own), and one base package a program
+            for (Pkg p : pk) if (p.kind == BASE || p.kind == UPDATE) own = Math.min(own, (int) (p.titleId & 0xF));
+            boolean[] based = new boolean[16];
+            for (Pkg p : pk) {
+                p.own = own;
+                if (p.kind != BASE) continue;
+                if (based[p.program()]) throw new IOException(f.getName() + " has more than one base package of program " + p.program());
+                based[p.program()] = true;
+            }
             return new Nup(f, r.key, len, tocOff, tocSize, blob, dirs, files, poolOff, poolSize, pk);
         }
     }
@@ -384,14 +396,26 @@ final class Nup {
     // ---- Packages ----
 
     Pkg base() {
-        for (Pkg p : packages) if (p.kind == BASE) return p;
+        for (Pkg p : packages) if (p.kind == BASE && p.program() == 0) return p;
         return null;
     }
 
+    /** The packages of a kind; a base's or an update's of program 0 (PEANUTS: another program's are newestOf's) */
     List<Pkg> of(int kind) {
         List<Pkg> out = new ArrayList<>();
-        for (Pkg p : packages) if (p.kind == kind) out.add(p);
+        for (Pkg p : packages) if (p.kind == kind && p.program() == 0) out.add(p);
         return out;
+    }
+
+    /** PEANUTS: program N's highest-version update, else its base (null when the file has no package of it); 0 is newest() */
+    Pkg newestOf(int program) {
+        Pkg best = null, base = null;
+        for (Pkg p : packages) {
+            if (p.program() != program || (p.kind != BASE && p.kind != UPDATE)) continue;
+            if (p.kind == BASE) { if (base == null) base = p; }
+            else if (best == null || p.version > best.version) best = p;
+        }
+        return best != null ? best : base;
     }
 
     /** The package a selector names, null when none (NUP.md: an error for the caller to say) */
@@ -402,9 +426,7 @@ final class Nup {
 
     /** No selector: the highest-version update, else the base */
     Pkg newest() {
-        Pkg best = null;
-        for (Pkg p : packages) if (p.kind == UPDATE && (best == null || p.version > best.version)) best = p;
-        return best != null ? best : base();
+        return newestOf(0);
     }
 
     /** The package a name's selector picks (null selector: newest) */
@@ -644,6 +666,7 @@ final class Nup {
     Meta gameMeta() throws IOException {
         Pkg app = null, upd = null;
         for (Pkg p : packages) {
+            if (p.program() != 0) continue;   // PEANUTS: the game's card is program 0's
             if (p.kind == BASE && app == null) app = p;
             if (p.kind == UPDATE && (upd == null || p.version > upd.version)) upd = p;
         }

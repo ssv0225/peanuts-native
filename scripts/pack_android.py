@@ -1306,12 +1306,26 @@ def place_cheats(g, out):
     if files: print(f'cheats: {", ".join(f.name for f in files)} into {d}')
 
 
+def check_aarch64(npdm, what):
+    """Refuse a 32-bit ARM (AArch32) program before any A64 parser or the rewriter reads its code. main.npdm's META flags at +0xc, bit 0 (Is64BitInstruction):
+    clear means AArch32 (the instruction set of Mario 3D All-Stars' program 3, Super Mario Galaxy). Ordinary Android packing supports AArch64 only; an A32
+    prototype path has its own packer and must check the NPDM itself, never bypass this guard through a flag of this script."""
+    try: d = npdm.read_bytes()
+    except OSError as e: raise Error(f'{what}: cannot read main.npdm ({e})') from None
+    if len(d) < 0x10 or d[:4] != b'META':
+        raise Error(f'{what}: main.npdm is not an NPDM, so the Android packer cannot check its instruction set (AArch64 only)')
+    if not d[0xC] & 1:
+        raise Error(f'{what}: the program is 32-bit ARM (AArch32): main.npdm\'s 64-bit instruction flag is clear. The Android packer supports only AArch64 programs; '
+                    'this program needs its dedicated AArch32 path')
+
+
 def main():
     ap = argparse.ArgumentParser(description='Pack a dumped game for the Android launcher: its code modules rewritten with --target android, no RomFS')
     ap.add_argument('game', type=Path, help='the game folder (base/exefs, base/romfs or an update\'s romfs, updates/<version>/, dlc/), or a .nup file')
     ap.add_argument('--version', type=int, help='the update version to pack (default: the newest in updates/; 0 = the base game)')
-    ap.add_argument('--program', type=int, default=0, help='pack program n > 0 of a dump folder (a Switch 2 Edition\'s program 1: updates/<version>/program/1/ in the console\'s layout) instead of the game '
-                                                            '(program 0): its own profile and pack folder; program 0\'s newest RomFS and the add-ons are named beside its own RomFS')
+    ap.add_argument('--program', type=int, default=0, help='pack program n > 0 of a dump folder (a Switch 2 Edition\'s program 1: updates/<version>/program/1/ in the console\'s layout) '
+                                                            'or of a multi-program .nup (program/<n>/ packages, android/NUP.md) instead of the game (program 0): its own profile and pack folder; '
+                                                            'program 0\'s newest RomFS and the add-ons are named beside its own RomFS')
     ap.add_argument('--out', type=Path, help='the pack folder (default: <game folder>/../<title ID>-work/android-pack)')
     ap.add_argument('-j', type=int, default=2, help='modules rewritten at once (default 2)')
     ap.add_argument('--shader-cache', type=Path, help='the folder of Vulkan shader libraries v-<V>/ (default: <title ID>-work/android-shaders/lib, the <title ID>-work beside or holding the pack folder)')
@@ -1348,14 +1362,17 @@ def main():
         app0, conorig = app, None
         vdir = folder   # PEANUTS(upstream-candidate): both version branches replace this before use; keep the path's type explicit
         if a.program:   # program n > 0: its package program/<n> stands where a version folder would; program 0's newest RomFS is its "conorig"
-            if pack_dump.nup.is_nup(folder): raise Error(f'--program {a.program}: {folder} is a .nup, which holds program 0 only; pack from the dump folder (updates/<version>/program/{a.program}/)')
-            found = pack_dump.program_dir(folder, a.program)
-            if found is None: raise Error(f'{folder}: no program/{a.program}/exefs/main.npdm in updates/<version>/ or base/ (the console\'s layout, docs/agents/01-extract.md)')
+            found = pack_dump.program_dir(folder, a.program)   # PEANUTS: a .nup's program/<n>/ packages too
+            if found is None: raise Error(f'{folder}: no program/{a.program}/exefs/main.npdm in updates/<version>/ or base/ (the console\'s layout, docs/agents/01-extract.md)'
+                                          + (' nor a program/<n>/ package of the .nup (import it again: nximport_cli brings every program)' if pack_dump.nup.is_nup(folder) else ''))
             ver, vdir = found
+            check_aarch64(vdir / 'exefs/main.npdm', f'{vdir}/exefs/main.npdm')   # PEANUTS: before profile lookup and any A64 parser or rewriter
             conorig = pack_dump.version_part(folder, vers, max(vers, default=0), 'romfs')
             app = pack_dump.program_id(vdir / 'exefs/main.npdm')
             if (app & pack_dump.TITLE_NUMBER & ~0xFF) != (app0 & pack_dump.TITLE_NUMBER) or (app & 0xFF) != a.program:
                 raise Error(f'{vdir}: program ID {app:016X} is not program {a.program} of {app0:016X}')
+        nup_program = app & 0xF if not a.program and pack_dump.nup.is_nup(folder) else 0   # PEANUTS: a .nup of program N (nximport_cli nup --program N): the application's title ID + N
+        if nup_program: app0 = app & ~0xFF
         try: g = game.load(f'{app:016X}')
         except SystemExit: raise Error(f'no profile dm/games/{app:016X}: the Android pack needs one (build_ipa_from_nsp.py makes a provisional one)') from None
         if not a.program:
@@ -1371,6 +1388,7 @@ def main():
             vdir = pack_dump.version_dir(folder, vers, ver)
             exe, romfs = pack_dump.version_part(folder, vers, ver, 'exefs'), pack_dump.version_part(folder, vers, ver, 'romfs')   # its own, else the base's
         if not (exe / 'main.npdm').is_file() or not romfs.is_dir(): raise Error(f'{vdir}: no exefs/main.npdm and romfs (neither its own nor the base\'s)')
+        check_aarch64(exe / 'main.npdm', f'{vdir}/exefs/main.npdm')   # PEANUTS: before any A64 parser or the rewriter reads the code
         if (pid := pack_dump.program_id(exe / 'main.npdm')) != app: raise Error(f'{vdir}: program ID {pid:016X}, the base is {app:016X}')
         mods = dump_modules(g, exe)
         srcs = {m: exe / m for m in mods}
@@ -1473,6 +1491,7 @@ def main():
                 *[('aoc', f'{pack_dump.dlc_index(tid, app)}\t{rel(p)}') for tid, p in sorted(dlc.items())],
                 # program n > 0: which program it is, the application (its save and add-ons), and each program index's RomFS (DM_ROMFS_PROGRAM_<i>: 0 is the game's, "conorig")
                 *([('program', str(a.program)), ('application', f'{app0:016X}'), ('romfs_program', f'0\t{rel(conorig)}'), ('romfs_program', f'{a.program}\t{rel(romfs)}')] if a.program else []),
+                *([('program', str(nup_program)), ('application', f'{app0:016X}'), ('romfs_program', f'{nup_program}\t{rel(romfs)}')] if nup_program else []),   # PEANUTS: a .nup of program N: its save and add-ons are the application's
                 *([('shaders', shaders.relative_to(out).as_posix())] if shaders else []), *[('scene_res', f'{n}\t{p}') for n, p in scenes], *[('variant', f'{v}\t{p}') for v, p in ready], ('packer', commit()), *([('made_by', a.made_by)] if a.made_by else [])]   # PEANUTS: variant rows
         stage('listing the build\'s files')
         tmp = out / 'pack.tsv.partial'

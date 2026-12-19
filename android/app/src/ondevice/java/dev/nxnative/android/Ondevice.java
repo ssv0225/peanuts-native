@@ -455,9 +455,50 @@ final class Ondevice {
             return false;
         }
 
+        /**
+         * PEANUTS: a finished program n job (PackService.nextProgram, built after the game's own): the application's card, with program 0's pack, if the list does
+         * not have it yet (the screen followed the program's job, so the game's own job was never seen done here)
+         */
+        void addApplication(Job j) {
+            Prefs.open(a, "ondevice").edit().putString("added", addedKey(j)).apply();
+            String app = j.titleId().substring(0, 14) + "00";
+            File appPack = AppStorage.pack(a, app);
+            for (Game g : Game.load(a)) if (GameList.samePath(g.gameDir, j.dump().getPath())) return;
+            Pack p;
+            try { p = Pack.read(appPack); } catch (IOException e) { return; }
+            if (p.simulated) return;
+            Game.put(a, new Game(app, p.name.isEmpty() ? app : p.name, j.dump().getPath(), appPack.getPath()));
+            a.refresh();
+        }
+
+        /**
+         * PEANUTS: a job for the first program n &gt; 0 of a .nup game that this app has a profile for and that has no build in the app's packs/ nor beside the game
+         * (where Edition.program looks), saved; null when every program has one (or the game is not a .nup)
+         */
+        static Job programDue(DumpCheck.Result r, Context c) {
+            if (!Nup.isNup(r.dump)) return null;
+            try {
+                Nup n = Nup.open(r.dump);
+                for (int q = 1; q < 16; q++) {
+                    if (n.newestOf(q) == null) continue;
+                    DumpCheck.Result pr = DumpCheck.checkProgram(r.dump, q, true);
+                    if (!pr.ok()) continue;
+                    File own = AppStorage.pack(c, pr.titleId), beside = new File(r.dump.getAbsoluteFile().getParentFile(), pr.titleId + "-work/android-pack");
+                    if (new File(own, "pack.tsv").isFile() || new File(beside, "pack.tsv").isFile()) continue;
+                    Job j = Job.createProgram(pr, q, own);
+                    j.save();
+                    return j;
+                }
+            } catch (Exception e) {
+                android.util.Log.w("Ondevice", "program build: " + e.getMessage());
+            }
+            return null;
+        }
+
         /** The finished job's game into the list (its dump and pack); a picked pack folder (Folders) follows to the new pack */
         void addGame(Job j) {
             if (!j.modArgs().isEmpty()) return;   // PEANUTS: a build with code mods has a pack of its own, never the game's list entry (onMessage)
+            if (j.program() > 0) { addApplication(j); return; }   // PEANUTS: program n is started from its application's card (Edition.program)
             Prefs.open(a, "ondevice").edit().putString("added", addedKey(j)).apply();
             if (listed(j)) return;
             Pack p;
@@ -660,6 +701,15 @@ final class Ondevice {
                 Game g = new Game(r.titleId, p.name.isEmpty() ? j.name() : p.name, r.dump.getPath(), packDir.getPath());
                 Game.put(a, g);   // one card per game (GameList)
                 a.refresh();
+                // PEANUTS: the game's own build fits, but another program of its .nup (NUP.md, Programs) has no build yet: that one is built now
+                Job pj = programDue(r, a);
+                if (pj != null) {
+                    Job.remember(a, pj.file);
+                    job = pj;
+                    show();
+                    startService(pj);
+                    return;
+                }
                 show();
                 new PadFocus.Builder(a).setTitle("Ready to play").setMessage("Its build fits these game files: nothing needs building.\n\nBuild: " + packDir).setPositiveButton("OK", null).show();   // PEANUTS: build text in the player's words (0.1.8)
             } catch (Exception e) {

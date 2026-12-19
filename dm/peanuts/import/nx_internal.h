@@ -154,9 +154,12 @@ typedef struct NxTitle {
     char program[33], control[33], data[33];   // NCA ids (hex, "" none)
     uint8_t program_sha[32], control_sha[32], data_sha[32];   // their SHA-256 as the CNMT records it (the whole NCA's)
     uint64_t program_size, control_size, data_size;           // and their sizes
+    uint32_t programs;                                          // a base's or an update's program indices (bit n: a Program record of index n), whichever is read
     const NxContainer *c; const NxEntry *meta;
     char name[256], publisher[256];
 } NxTitle;
+extern int nx_program, nx_program_max;   // the program index a base's and an update's records are read for (nximport_set_program; 0: the game itself); PEANUTS: nx_program_max,
+                                         // the highest program index (1-15) a base or update CNMT read since names (nximport_write_nup_take writes programs 1 to it)
 int nx_container_titles(NxContainer *c, NxTitle **out, int *count);   // every CNMT in the container (malloc'd array)
 int nx_title_control(const NxTitle *t, NxNca *control);               // opens the control NCA (-1 none)
 

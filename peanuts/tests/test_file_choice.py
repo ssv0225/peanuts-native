@@ -35,7 +35,7 @@ class Jvm(unittest.TestCase):
 class Wiring(unittest.TestCase):
     def test_the_importer(self):
         c = read(IMPORT / 'nximport.c')
-        self.assertEqual(c.count('!taken(take, t)) continue;'), 2, 'both passes: what unpacking takes, and the packages')
+        self.assertEqual(c.count('!taken(take, t)) continue;'), 3, 'both passes: what unpacking takes, and the packages; and the other programs\' updates (android/NUP.md, Programs)')
         self.assertIn('nximport_write_nup_take(out_nup, inputs, n_inputs, base_title_id, NULL, progress, user)', c, 'without a choice: everything, as before')
         jni = read(IMPORT / 'nximport_jni.c')
         self.assertIn('jlong update, jobjectArray without, jobject cb)', jni)
