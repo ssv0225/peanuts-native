@@ -288,19 +288,24 @@ void nxhost_text_input_callback(nxhost_text_input_fn fn, void *ctx) {
     atomic_store(&g_ti_ctx, ctx); atomic_store(&g_ti_fn, fn);
     LOG("input: the keyboard applet goes to the launcher's input box%s", fn ? "" : " (none: cancel)");
 }
-static void input_hold(int on) {
-    pthread_mutex_lock(&g_mu);
-    g_held = on;
+static int g_held_reasons;   // holders of the input (the input box, the picker, the join screen, the web page); g_held is 1 while any does
+static void input_hold_apply(int held) {   // under g_mu: the first hold lets everything the game saw go, the last release gives the reads back
+    g_held = held;
     for (int p = 0; p < DM_PLAYERS; p++) if (pad_slot_mask(&g_slots) >> p & 1) { memset(&g_pad[p], 0, sizeof g_pad[p]); g_pad[p].map = pad_map(); publish_pad(p); }
     touch_release_all();
+}
+void dm_input_hold(int on) {
+    pthread_mutex_lock(&g_mu);
+    if (on) { if (g_held_reasons++ == 0) input_hold_apply(1); }
+    else if (g_held_reasons > 0) { if (--g_held_reasons == 0) input_hold_apply(0); }
     pthread_mutex_unlock(&g_mu);
 }
 int android_text_input(const char *title, const char *sub, const char *guide, const char *initial, int max_chars, int min_chars, char *out, int out_cap) {
     nxhost_text_input_fn fn = atomic_load(&g_ti_fn);
     if (!fn) return -1;
-    input_hold(1);
+    dm_input_hold(1);
     int r = fn(atomic_load(&g_ti_ctx), title ? title : "", sub ? sub : "", guide ? guide : "", initial ? initial : "", max_chars, min_chars, out, out_cap);
-    input_hold(0);
+    dm_input_hold(0);
     if (r > 0 && out_cap > 0) out[out_cap - 1] = 0;
     return r > 0 ? 1 : 0;
 }
@@ -314,11 +319,11 @@ __attribute__((weak)) void dm_thread_native_wait(int entering);   // PEANUTS: hl
 int android_user_select(const char *const *names, const int *offered, int n, int def) {
     nxhost_user_select_fn fn = atomic_load(&g_us_fn);
     if (!fn) return -2;
-    input_hold(1);
+    dm_input_hold(1);
     if (dm_thread_native_wait) dm_thread_native_wait(1);   // PEANUTS: the game's thread waits for the player here (a native wait, as hle_nvn.c's pacing sleeps): a stop of all threads does not wait the screen out
     int r = fn(atomic_load(&g_us_ctx), names, offered, n, def);
     if (dm_thread_native_wait) dm_thread_native_wait(0);   // PEANUTS
-    input_hold(0);
+    dm_input_hold(0);
     return r;
 }
 
@@ -359,7 +364,7 @@ static void join_apply(void) {   // under g_mu
 int android_controller_support(const void *arg, int *count) {
     nxhost_ctrl_fn fn = atomic_load(&g_ctrl_fn);
     if (!fn || !arg) return -2;
-    input_hold(1);
+    dm_input_hold(1);
     pthread_mutex_lock(&g_mu);
     const void *held[DM_PLAYERS]; for (int p = 0; p < DM_PLAYERS; p++) held[p] = g_slots.owner[p];
     if (!held[0]) held[0] = HANDHELD;   // no controller on player 1: the on-screen controls are its controller, as a console's handheld one
@@ -378,7 +383,7 @@ int android_controller_support(const void *arg, int *count) {
     g_joining = 0;
     pthread_mutex_unlock(&g_mu);
     fn(atomic_load(&g_ctrl_ctx), 0);
-    input_hold(0);
+    dm_input_hold(0);
     return ok;
 }
 static void tabless(char *d, size_t n, const char *s) {   // a field of the state text: no tabs or line breaks
