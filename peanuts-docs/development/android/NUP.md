@@ -34,7 +34,7 @@ whose title ID is the application's (or its update's) plus N, as the console num
 importer (`nximport_cli nup`) takes each program index the CNMTs list (a content record's id offset, byte 0x37) and writes
 its packages beside program 0's, each update's RomFS patched over its own program's base, and leaves a program's base out
 when its update carries the whole program, as for program 0. When an update patches a program whose base is not among the
-inputs, that program's update is left out, with a line on the importer's standard error saying so.
+inputs, that program's update is left out, with a line on the importer's standard error saying so. `nximport_cli nup --program <n>` writes program n alone, as a game of its own.
 
 | selector | package |
 |---|---|
@@ -48,7 +48,11 @@ folder beside `base/` and `update/`. A program's pack is made from the same `.nu
 android-pack` (the application's save and add-ons: pack.tsv's `application` row) and names each program's RomFS
 (`romfs_program`). On the phone, `oe::ExecuteProgram(n)` starts the card's own game with program n's pack (`Edition.program`,
 from the app's `packs/<program ID>` or beside the game) in a new process, and leaving program n (its `ExitProcess`) starts
-program 0 again. The phone's own Prepare builds them too (`PackService.nextProgram`, `Ondevice.programDue`): after the game's
+program 0 again.
+
+Before any A64 parser or the rewriter reads a program's code, the ordinary Android packer checks `main.npdm`'s 64-bit
+instruction flag: an AArch32 program (Super Mario 3D All-Stars' program 3, Super Mario Galaxy) is refused with an error
+saying it needs its dedicated AArch32 path. The phone's own Prepare builds them too (`PackService.nextProgram`, `Ondevice.programDue`): after the game's
 own job, or when the game's own pack already fits, each program the app has a profile for and that has no pack in `packs/`
 or beside the game gets a job of its own (`Job.program`: the same steps on `program/<n>/`, `--program n`). The library
 keeps one card, the application's.

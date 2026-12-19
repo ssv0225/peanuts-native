@@ -82,7 +82,8 @@ NXIMPORT_API void nximport_cancel(int on);
 // a <id>.nca/00 folder too) or a .zip of the same NCAs flat inside it (nx_zip.c; stored or deflated members, ZIP64 sizes if the zip tool wrote them).
 NXIMPORT_API int nximport_firmware_fonts(const char *firmware_dir, const char *out_dir);
 // Checks a .nup (superblock, TOC SHA-256, bounds) and lists every file: path is "<package>/<exefs|romfs>/<path>" with the package named as a selector
-// (base, update/<version>, addon/<title id>). entry may be NULL (check only); returning non-zero from it stops the listing (not an error).
+// (base, update/<version>, addon/<title id>, or program/<n>/base and program/<n>/update/<version> for another program). entry may be NULL (check only);
+// returning non-zero from it stops the listing (not an error).
 NXIMPORT_API int nximport_verify_nup(const char *nup, int (*entry)(void *user, const char *path, unsigned long long size, unsigned long long offset, int codec), void *user);
 // Reads a raw (codec 0) file of a .nup by its path as nximport_verify_nup lists it → out_file.
 NXIMPORT_API int nximport_nup_extract(const char *nup, const char *path, const char *out_file);

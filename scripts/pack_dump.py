@@ -105,7 +105,7 @@ def program_dir(dump, n):
     keep it (github.com/a55uka/nup discover.py): program/<n>/ in the version folder in the console's layout (program/<n>/program/ when a data content shares the
     index), program<n>/ beside the version's own exefs/ and romfs/ in the flattened one (leading zeros allowed; scripts/dump_layout.py), and Yoink's switch2/base/
     and switch2/updates/<version>/ (program 1, flattened); a one-version folder's own program<n>/ is the base's. PEANUTS: in a NUP file, its program/<n>/ packages
-    (peanuts-docs/development/android/NUP.md, Programs: base and update packages of title ID + n), the newest that has exefs/main.npdm"""
+    (android/NUP.md, Programs: base and update packages of title ID + n), the newest that has exefs/main.npdm"""
     if nup.is_nup(dump):
         n_ = nup.open_nup(dump)
         found = [(p.version if p.kind == nup.UPDATE else 0, romfs.Path(f'{n_.path}:{p.selector}')) for p in n_.packages if p.kind in (nup.BASE, nup.UPDATE) and p.program == n]
@@ -149,8 +149,8 @@ def nup_scan(path):
     code = [p for p in base + sorted((p for p in n.packages if p.kind == nup.UPDATE and not p.program), key=lambda p: -p.version) if p.exefs != nup.NONE and (pkg(p) / 'exefs/main.npdm').is_file()]
     if not code: raise Error(f'{path}: no package with exefs/main.npdm (neither the base nor an update)')
     app = program_id(pkg(code[0]) / 'exefs/main.npdm')
-    # a NUP file holds one program: the game (program 0), or one program of a multi-program application (nximport_cli nup --program n, Hotline Miami
-    # Collection's games), whose main.npdm carries the program ID (the application's with n in its low byte), as a dump folder's program n does
+    # a NUP file's own program is its lowest (Package.program): program 0's package is the game, or a .nup of one program alone (nximport_cli nup
+    # --program n, Hotline Miami Collection's games) reads as that game: its main.npdm carries the program ID (the application's with n in its low byte), as a dump folder's program n does
     if app & 0xF00: raise Error(f'{path}: base program ID {app:016X} is not a base title ID')
     app0 = app & ~0xFF   # PEANUTS: the application: its add-ons' title IDs are the application's
     vers = {p.version: pkg(p) for p in n.packages if p.kind == nup.UPDATE and not p.program}   # PEANUTS: program 0's (another program's are program_dir's)

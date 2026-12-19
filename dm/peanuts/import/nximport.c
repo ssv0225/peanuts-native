@@ -54,11 +54,13 @@ static void fill_info(NxImportInfo *o, const NxTitle *t) {
 }
 
 int nximport_probe(const char *path, NxImportInfo *out, int max, int *count) {
-    NxContainer c; NxTitle *ts = NULL; int n = 0;
+    NxContainer c; NxTitle *ts = NULL; int n = 0, old = nx_program;   // PEANUTS: every CNMT read for its programs mask, then the one asked for
     if (count) *count = 0;
     if (!nx_keys.loaded) { nx_err("keys not loaded (nximport_keys)"); return -1; }
     if (nx_container_open(&c, path)) return -1;
-    if (nx_container_titles(&c, &ts, &n)) { nx_container_close(&c); return -1; }
+    nx_program_max = 0;
+    if (nx_container_titles(&c, &ts, &n)) { nx_program = old; nx_container_close(&c); return -1; }
+    nx_program = old;
     for (int i = 0; i < n && i < max; i++) fill_info(&out[i], &ts[i]);
     if (count) *count = n;
     free(ts); nx_container_close(&c); return 0;

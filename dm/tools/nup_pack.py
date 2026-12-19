@@ -56,16 +56,32 @@ def discover(src, only):
         return root
     # the packages where scripts/pack_dump.py finds them, in either layout (the console's: <version folder>/program/0/, or the flattened one)
     root = lambda p: str(pack_dump.package_root(Path(p)))
+    def program_root(v, q):   # PEANUTS: program q > 0 of a version folder (multi-program fixtures): program/q/ or programq/
+        if q == 0: return root(v)
+        d = Path(v)
+        cands = [d / f'program/{q}', d / f'program/{q}/program'] if d.is_dir() else []
+        if d.is_dir(): cands += sorted(c for c in d.iterdir() if c.is_dir() and re.fullmatch(r'program0*([1-9]\d*)', c.name) and int(c.name[7:]) == q)
+        for c in cands:
+            if os.path.isdir(c / 'exefs') or os.path.isdir(c / 'romfs'): return str(c)
+        return None
     base = root(os.path.join(src, 'base'))
     base_tid = npdm_program_id(os.path.join(base, 'exefs', 'main.npdm'))
     has_base = os.path.isdir(os.path.join(src, 'base'))
-    if has_base and 'base' in only: pk.append((0, base_tid, 0, 0, content(base)))
     up = os.path.join(src, 'updates')
-    if os.path.isdir(up) and 'update' in only:
-        for v in sorted((v for v in os.listdir(up) if re.fullmatch(r'\d+', v)), key=int):
-            r = root(os.path.join(up, v))
-            tid = npdm_program_id(os.path.join(r, 'exefs', 'main.npdm')) or base_tid
-            pk.append((1, tid, int(v), 0 if has_base else 1, content(r)))
+    ups = sorted((v for v in os.listdir(up) if re.fullmatch(r'\d+', v)), key=int) if os.path.isdir(up) else []
+    programs = [0] + [q for q in range(1, 16) if has_base and program_root(os.path.join(src, 'base'), q)
+                      or any(program_root(os.path.join(up, v), q) for v in ups)]
+    for q in programs:
+        b = program_root(os.path.join(src, 'base'), q) if has_base else None
+        has_b = b is not None
+        tid_q = (npdm_program_id(os.path.join(b, 'exefs', 'main.npdm')) if b else 0) or (base_tid if q == 0 else base_tid + q)
+        if has_b and 'base' in only: pk.append((0, tid_q, 0, 0, content(b)))
+        if 'update' in only:
+            for v in ups:
+                r = program_root(os.path.join(up, v), q)
+                if r is None: continue
+                tid = npdm_program_id(os.path.join(r, 'exefs', 'main.npdm')) or tid_q
+                pk.append((1, tid, int(v), 0 if has_b else 1, content(r)))
     dl = os.path.join(src, 'dlc')
     if os.path.isdir(dl) and 'addon' in only:
         for t in sorted(t for t in os.listdir(dl) if re.fullmatch(r'[0-9a-fA-F]{16}', t)):

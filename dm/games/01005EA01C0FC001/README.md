@@ -4,7 +4,7 @@ Program 1 of [SONIC X SHADOW GENERATIONS](../01005EA01C0FC000/README.md) (`01005
 
 ## Status
 
-Plays from SONIC X SHADOW GENERATIONS' card on an AYN Thor: its game select starts Sonic Generations in a new process, which reaches its intro and title screen at the game's own 30 fps (31.5 fps measured over 25 s), and holding B on that title ("Return to Game Select") starts program 0 again. No crash either way. It has no card of its own: one game, one card ([android/NUP.md](../../../peanuts-docs/development/android/NUP.md), Programs).
+Plays from SONIC X SHADOW GENERATIONS' card on an AYN Thor: its game select starts Sonic Generations in a new process, which reaches its intro and title screen at the game's own 30 fps (31.5 fps measured over 25 s), and holding B on that title ("Return to Game Select") starts program 0 again. No crash either way. It has no card of its own: one game, one card ([peanuts-docs/development/android/NUP.md](../../../peanuts-docs/development/android/NUP.md), Programs).
 
 ## Tested on
 

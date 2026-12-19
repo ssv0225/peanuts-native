@@ -263,7 +263,7 @@ class Nup:
         return sorted({p.program for p in self.packages if p.program})
 
     def select(self, selector):
-        """The package of a selector (`base`, `update/<version>`, `addon/<title id>`; None or '' = default())"""
+        """The package of a selector (`base`, `update/<version>`, `addon/<title id>`, `program/<n>/base`, `program/<n>/update/<version>`; None or '' = default())"""
         if not selector: return self.default()
         m = re.fullmatch(r'(?:program/([1-9]|1[0-5])/)?(?:(base)|update/([0-9]+))|addon/([0-9a-fA-F]{16})', selector)
         if not m: raise Error(f'{selector!r} is not a package selector (base, update/<version>, addon/<16 hex digits>, program/<n>/base, program/<n>/update/<version>)')

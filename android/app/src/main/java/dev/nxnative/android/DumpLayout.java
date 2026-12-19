@@ -148,7 +148,7 @@ public final class DumpLayout {   // PEANUTS: the library previews the same snap
      * newest version that has its exefs/main.npdm, an update's, else the base's. Where the dump tools keep it: program/&lt;n&gt;/ in the version folder in the
      * console's layout (program/&lt;n&gt;/program/ when a data content shares the index), program&lt;n&gt;/ beside the version's exefs/ and romfs/ in the flattened one
      * (updates/&lt;v&gt;/program1/, leading zeros allowed), and Yoink's switch2/updates/&lt;v&gt;/ and switch2/base/ (program 1); a one-version folder's own
-     * program&lt;n&gt;/ is the base's. null when none has it, and for a .nup, which holds program 0 only
+     * program&lt;n&gt;/ is the base's. null when none has it, and for a .nup, whose program/&lt;n&gt;/ packages BuildCheck reads directly (NUP.md, Programs)
      */
     static File programDir(File dump, int n) {
         if (Nup.isNup(dump)) return null;

@@ -13,15 +13,24 @@ import java.io.IOException;
  * oe::ExecuteProgram's relay in the launcher's process (GameActivity.executeProgram starts it): a black screen while the game's :game process ends, then program
  * to_program of the same application in a new :game process, started by Home (launch), with the launch parameter file (GameActivity: DM_LAUNCH_PARAM). It must wait: the host starts once
  * per process and GameActivity is singleTask, so a start before the old process is gone would land in it. The program is the library's card of its title ID, else
- * program n of the card's dump folder (Edition.program). When it cannot start (no profile, no pack, a pack that does not fit), a dialog says why and offers the
+ * program n of the card's dump folder or .nup (Edition.program). When it cannot start (no profile, no pack, a pack that does not fit), a dialog says why and offers the
  * application's program 0 again
  */
 public final class ProgramSwitchActivity extends Activity {
+    private static final String STATE_LAUNCHED = "launched";
+    private boolean launched;   // the start went out; a recreation after that finishes instead of starting twice
+
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        if (saved != null) { finish(); return; }   // recreated: the switch already ran
+        launched = saved != null && saved.getBoolean(STATE_LAUNCHED);
+        if (launched) { finish(); return; }   // recreated after the start went out
         final Intent req = getIntent();
         new Thread(() -> runSwitch(req), "nx-prog-switch").start();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        out.putBoolean(STATE_LAUNCHED, launched);
     }
 
     private void runSwitch(Intent req) {
@@ -59,13 +68,13 @@ public final class ProgramSwitchActivity extends Activity {
         }
         if (problem != null) { showError(req, card, "Cannot start " + target.name, problem); return; }
         gameEnv(target);
-        final Game t = target;
-        runOnUiThread(() -> launch(req, t, req.getStringExtra("param_file")));
+        final Game c = card, t = target;
+        runOnUiThread(() -> launch(req, c, t, req.getStringExtra("param_file")));
     }
 
     /**
-     * The program's own env lines, which Play from the library writes before a start (dev.peanuts.ui.Library.play, FontGate.refusal): PN_BUILD_ID, and the
-     * app's own lines taken out of them (GameEnv.ensureDefaults; the start sets those, dev.peanuts.build.OwnEnv). PN_BUILD_ID only when the game files are this program's own (a .nup of program n): program n of the card's dump
+     * The program's own env lines, which Play from the library writes before a start (dev.peanuts.ui.Library.play, FontGate.refusal): the shared fonts, the Miis
+     * and the users' pictures, and PN_BUILD_ID. PN_BUILD_ID only when the game files are this program's own (a .nup of program n): program n of the card's dump
      * folder would get program 0's build ID
      */
     private void gameEnv(Game target) {
@@ -82,13 +91,23 @@ public final class ProgramSwitchActivity extends Activity {
      * The checked start goes to Home, which starts it as Play does (MainActivity.startWithDriver, the one start of a player's pack besides FrontendLaunch.play). Home
      * is exported: it takes the start only with this one-time token (take), never from the intent's own extras
      */
-    private void launch(Intent req, Game target, String paramFile) {
-        if (isFinishing() || isDestroyed()) return;
+    private void launch(Intent req, Game card, Game target, String paramFile) {
+        if (isFinishing() || isDestroyed() || launched) return;
         Handoff start = new Handoff(java.util.UUID.randomUUID().toString(), target, paramFile != null ? paramFile : "none",
                 req.getStringExtra(dev.peanuts.users.WhoPlays.EXTRA), req.getIntExtra("display_id", Display.INVALID_DISPLAY),
                 req.getBooleanExtra("no_pause", false), req.getBooleanExtra("show_when_locked", false), req.getIntExtra("from_program", -1));
+        launched = true;
         handed.set(start);
-        startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION).putExtra(TOKEN, start.token));
+        try {
+            startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_NO_ANIMATION).putExtra(TOKEN, start.token));
+        } catch (RuntimeException e) {
+            handed.compareAndSet(start, null);
+            launched = false;
+            if (paramFile != null && !paramFile.isEmpty() && !paramFile.equals("none")) new File(paramFile).delete();
+            android.util.Log.w("nxnative", "ExecuteProgram: cannot start the launcher", e);
+            showError(req, card, "Cannot switch game", "Android refused to open the launcher: " + e.getMessage());
+            return;
+        }
         finish();
         overridePendingTransition(0, 0);
     }
@@ -125,7 +144,7 @@ public final class ProgramSwitchActivity extends Activity {
             if (isFinishing() || isDestroyed()) return;
             dev.peanuts.ui.Sheet b = new dev.peanuts.ui.Sheet(this).setTitle(title).setMessage(message).setCancelable(false)
                     .setNegativeButton("Close", (d, w) -> finish());
-            if (menu != null && Profile.missing(menu.titleId, menu.name) == null) b.setPositiveButton("Return to " + menu.name, (d, w) -> launch(req, menu, null));
+            if (menu != null && Profile.missing(menu.titleId, menu.name) == null) b.setPositiveButton("Return to " + menu.name, (d, w) -> launch(req, card, menu, null));
             b.show();
         });
     }

@@ -1,9 +1,9 @@
 // A NUP container (github.com/a55uka/nup, SPEC.md 1.0-draft; peanuts-docs/development/android/NUP.md) as a RomFS image: one package's RomFS subtree is turned into the
 // in-memory index a DMROMFS1 image has (romfs_image.h), so hle_fs.c's lookups, listings and sizes are the same code for both.
 //
-// Naming: "<file>.nup", "<file>.nup:<selector>" or "<file>.nup:<selector>/romfs", the selector being base, update/<decimal version> or
-// addon/<16 hex digits>; with none, the highest-version update's RomFS, else the base's. The host's own add-on mounts use "aoc/<index>": the addon
-// package whose title ID's low 12 bits are the index (pack_android.py's index, tid - application - 0x1000).
+// Naming: "<file>.nup", "<file>.nup:<selector>" or "<file>.nup:<selector>/romfs", the selector being base, update/<decimal version>,
+// addon/<16 hex digits>, program/<n>/base or program/<n>/update/<decimal version>; with none, the highest-version update's RomFS, else the base's.
+// The host's own add-on mounts use "aoc/<index>": the addon package whose title ID's low 12 bits are the index (pack_android.py's index, tid - application - 0x1000).
 //
 // Files: a raw file (codec 0) is an image entry like a DMROMFS1 file (a = its extent's offset in the .nup, b = its size) and is read with pread.
 // A zstd file (codec 1, one frame for the whole file) has IMG_ENT_ZSTD set, a = its index in the image's nup_z table; it is decompressed whole
@@ -162,7 +162,7 @@ static romfs_img *nup_image_open(const char *spec, char *why, size_t wn) {
     else if (!strncmp(sel, "update/", 7) && sel[7] && strspn(sel + 7, "0123456789") == strlen(sel + 7)) { want_kind = 1; want_ver = (uint32_t)strtoul(sel + 7, NULL, 10); }
     else if (!strncmp(sel, "addon/", 6) && strlen(sel + 6) == 16 && strspn(sel + 6, "0123456789abcdefABCDEF") == 16) { want_kind = 2; want_tid = strtoull(sel + 6, NULL, 16); }
     else if (!strncmp(sel, "aoc/", 4) && sel[4] && strspn(sel + 4, "0123456789") == strlen(sel + 4)) { want_kind = 2; aoc = atoi(sel + 4); }
-    else NUP_BAD("unknown selector \"%s\" (base, update/<version> or addon/<title ID>)", sel);
+    else NUP_BAD("unknown selector \"%s\" (base, update/<version>, addon/<title ID> or program/<n>/{base,update/<version>})", sel);
     int own = 15;   // PEANUTS: the file's own program, the lowest among its base and update packages: a .nup of one program alone reads as a game
     for (uint32_t i = 0; i < npk; i++) { const uint8_t *p = toc + o_pk + 0x40ull * i; if (p[0x18] < 2 && (int)(nup_u64(p) & 0xF) < own) own = (int)(nup_u64(p) & 0xF); }
     for (uint32_t i = 0; i < npk; i++) {

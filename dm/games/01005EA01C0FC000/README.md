@@ -4,7 +4,7 @@ Update 1.1.0 (v131072) over the base game, SDK 17.5.3. Hedgehog Engine 2 on NVN,
 
 ## Status
 
-Shadow Generations plays on an AYN Thor: title, game select, the opening, Space Colony ARK act 1 with input, at the game's own 30 fps. Sonic Generations (the other half, program 1, `01005EA01C0FC001`) starts from the game select in a new process, and its "Return to Game Select" comes back here; one card for both ([android/NUP.md](../../../peanuts-docs/development/android/NUP.md), Programs).
+Shadow Generations plays on an AYN Thor: title, game select, the opening, Space Colony ARK act 1 with input, at the game's own 30 fps. Sonic Generations (the other half, program 1, `01005EA01C0FC001`) starts from the game select in a new process, and its "Return to Game Select" comes back here; one card for both ([peanuts-docs/development/android/NUP.md](../../../peanuts-docs/development/android/NUP.md), Programs).
 
 ## Tested on
 

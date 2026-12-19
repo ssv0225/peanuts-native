@@ -7,9 +7,9 @@
 
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
-#include <stdio.h>    // PEANUTS: sscanf (DM_LAUNCH_PARAM)
+#include <stdio.h>    // PEANUTS: file I/O (DM_LAUNCH_PARAM)
 #include <string.h>
-#include <unistd.h>   // PEANUTS: sleep (ExecuteProgram waits for the front end to end the process)
+#include <unistd.h>   // PEANUTS: sleep/pause (ExecuteProgram and dm_program_return wait for the front end to end the process)
 static _Atomic int g_opmode = -1;
 int dm_opmode(void) {
     int m = g_opmode;
@@ -177,6 +177,7 @@ HLE_FORCE_BIG("_ZN2nn2oe14ExecuteProgramEiPKvm", "launch another program of the 
     oe_exec_fn cb = atomic_load(&g_exec_cb);
     if (!cb) { (void)param; LOG("[RED] oe::ExecuteProgram(%d, %zu bytes of parameters): the host runs only this program; the game carries on", index, n); return; }
     if (index < 0 || index > 15) { LOG("[RED] oe::ExecuteProgram(%d, %zu bytes): not a program index; the game carries on", index, n); return; }
+    if (param && n > 4096) { LOG("[RED] oe::ExecuteProgram(%d, %zu bytes): the launch parameter is longer than 4096 bytes; the game carries on", index, n); return; }
     pthread_mutex_lock(&g_exec_mu);
     if (g_exec_state) {   // a second caller while the launcher is asked: it waits for the answer; taken, the process is about to end; refused, the game carries on
         while (g_exec_state == 1) pthread_cond_wait(&g_exec_cv, &g_exec_mu);
@@ -188,8 +189,7 @@ HLE_FORCE_BIG("_ZN2nn2oe14ExecuteProgramEiPKvm", "launch another program of the 
     }
     g_exec_state = 1;
     pthread_mutex_unlock(&g_exec_mu);
-    size_t copy_n = param ? (n < 4096 ? n : 4096) : 0;
-    if (param && n > 4096) LOG("[RED] oe::ExecuteProgram(%d): parameter cut from %zu to 4096 bytes", index, n);
+    size_t copy_n = param ? n : 0;
     LOG("oe::ExecuteProgram(%d, %zu bytes): handing off to the launcher", index, copy_n);
     oe_exec_req_t *r = calloc(1, sizeof *r);
     if (!r) { LOG("[RED] oe::ExecuteProgram(%d): out of memory; the game carries on", index); oe_exec_answer(0); return; }

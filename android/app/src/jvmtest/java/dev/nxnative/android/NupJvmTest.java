@@ -163,7 +163,60 @@ public final class NupJvmTest {
         }
         folderRows(t);
         dumps(repo, d, t);
+        multiProgram(repo, t);
         System.out.println("ok " + n);
+    }
+
+    // ---- A multi-program .nup (android/NUP.md, Programs): programs 0 to 3, program/<n>/ selectors, per-program pack rows and build checks ----
+
+    static void multiProgram(File repo, File t) throws IOException, InterruptedException {
+        long id = Long.parseUnsignedLong(TID, 16);
+        File d = new File(t, "Multi");
+        for (int q = 0; q < 4; q++) {
+            for (String kind : new String[] {"base", "update"}) {
+                File p = new File(d, (kind.equals("base") ? "base/program/" : "updates/458752/program/") + q);
+                int seed = 200 + q * 2 + (kind.equals("update") ? 1 : 0);
+                write(new File(p, "exefs/main"), nso(seed, 6000));
+                write(new File(p, "exefs/main.npdm"), npdm(id + q, 0));
+                write(new File(p, "romfs/which.txt"), (q + "-" + kind).getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        File file = pack(repo, d, new File(t, "multi.nup"), "python3", true);
+        Nup x = Nup.open(file);
+        check(x.packages.size() == 8, "multi: 8 packages, not " + x.packages.size());
+        check(x.base() != null && x.base().selector().equals("base") && x.newest() == x.find("update/458752"), "multi: program 0 keeps base and update selectors");
+        check(x.of(Nup.BASE).size() == 1 && x.of(Nup.UPDATE).size() == 1, "multi: of() is program 0's packages");
+        check(x.find("program/0/base") == null && x.find("program/16/base") == null, "multi: program 0 and 16 have no program/ selector");
+        for (int q = 1; q < 4; q++) {
+            Nup.Pkg b = x.find("program/" + q + "/base"), u = x.find("program/" + q + "/update/458752");
+            check(b != null && u != null && x.newestOf(q) == u, "multi: program " + q + " packages and newestOf");
+            check(b.selector().equals("program/" + q + "/base") && u.selector().equals("program/" + q + "/update/458752") && b.program() == q && u.program() == q, "multi: program " + q + " selectors");
+            check(Arrays.equals(x.read(x.lookup(b, "romfs/which.txt"), -1), (q + "-base").getBytes(StandardCharsets.UTF_8)), "multi: program " + q + " base RomFS");
+            check(Arrays.equals(x.read(x.lookup(u, "romfs/which.txt"), -1), (q + "-update").getBytes(StandardCharsets.UTF_8)), "multi: program " + q + " update RomFS");
+        }
+        check(x.newestOf(4) == null, "multi: no program 4");
+        check(DumpLayout.versions(file).equals(List.of(0L, 458752L)), "multi: DumpLayout.versions is program 0's");
+        Nup.Ref ref = Nup.parse("/s/G.nup:program/2/update/007/romfs");
+        check(ref.selector.equals("program/2/update/7") && ref.sub.equals("romfs"), "multi: parse program selector: " + ref);
+        for (String bad : new String[] {"G.nup:program/0/base", "G.nup:program/16/base", "G.nup:program/2/romfs", "G.nup:program/2/update/x"}) {
+            boolean threw = false;
+            try { Nup.parse(bad); } catch (IllegalArgumentException e) { threw = true; }
+            check(threw, "multi: refused selector: " + bad);
+        }
+        File pdir = new File(t, "pack-multi");
+        write(new File(pdir, "pack.tsv"), ("format\t1\ntarget\tandroid\ntitle_id\t" + TID + "\nname\tGame\nversion\t458752\nprogram\t2\napplication\t" + TID
+                + "\nromfs_program\t0\tmulti.nup:update/458752/romfs\nromfs_program\t2\tmulti.nup:program/2/update/458752/romfs\n"
+                + "romfs\tmulti.nup:program/2/update/458752/romfs\nmodules\tmain\nbuild\tmain=aa\n").getBytes(StandardCharsets.UTF_8));
+        write(new File(pdir, "main.patched.bin"), new byte[1]);
+        Pack p = Pack.read(pdir);
+        String abs = file.getAbsolutePath();
+        Map<Integer, String> rp = p.romfsProgramPaths(file);
+        check(p.program == 2 && rp.size() == 2 && rp.get(0).equals(abs + ":update/458752/romfs") && rp.get(2).equals(abs + ":program/2/update/458752/romfs"),
+                "multi: romfsProgramPaths on a .nup: " + rp);
+        BuildCheck.Mod mod = BuildCheck.mod(file, "program/2", "main");
+        byte[] want = bytes(new File(d, "updates/458752/program/2/exefs/main"));
+        check(mod.error == null && mod.exists() && mod.label.equals("program/2/update/458752/exefs/main")
+                && Arrays.equals(mod.head(0x60), Arrays.copyOf(want, 0x60)), "multi: BuildCheck.mod reads program 2's code: " + mod.label + " " + mod.error);
     }
 
     // ---- Dumps Prepare starts from (Pack.isDump) ----

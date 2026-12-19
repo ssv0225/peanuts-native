@@ -1407,6 +1407,93 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 .setPositiveButton("OK", null).show();
     }
 
+    /** Launch parameter files of earlier switches (oe-launch-*.bin in the cache), except the one this start reads; a file younger than 30 s may be a start's still on its way */
+    private static void pruneLaunchParams(File cacheDir, String keep) {
+        File[] list = cacheDir == null ? null : cacheDir.listFiles((d, name) -> name.startsWith("oe-launch-") && name.endsWith(".bin"));
+        if (list == null) return;
+        long cutoff = System.currentTimeMillis() - 30_000L;
+        for (File f : list) if (!f.getAbsolutePath().equals(keep) && f.lastModified() < cutoff && !f.delete()) android.util.Log.w("nxnative", "cannot delete " + f);
+    }
+
+    /**
+     * oe::ExecuteProgram(index, param) from nxlaunch.c (exec_program_cb, a plain host thread; the host stopped audio and graphics): the launch parameter goes into a
+     * cache file, the save lock is released and ProgramSwitchActivity starts on this screen's display, which waits for this process to end and starts program index.
+     * true once it is started and this screen finishes (the host then exits); false leaves the game running: no game screen, a shader capture, a Local Play room
+     */
+    static boolean executeProgram(int index, byte[] param) {
+        final GameActivity a = activeInstance;
+        if (a == null || a.isFinishing() || dev.peanuts.build.ShaderCapture.active(a) || dev.peanuts.local.LocalStart.active()) return false;
+        String paramPath = null;
+        if (param != null && param.length > 0) {
+            File dst = new File(a.getCacheDir(), "oe-launch-" + android.os.Process.myPid() + "-" + execSeq.incrementAndGet() + ".bin"), tmp = new File(dst.getPath() + ".tmp");
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(tmp)) { out.write(param); out.getFD().sync(); }
+            catch (IOException e) { android.util.Log.w("nxnative", "ExecuteProgram: cannot write the launch parameter", e); tmp.delete(); return false; }
+            if (!tmp.renameTo(dst)) { android.util.Log.w("nxnative", "ExecuteProgram: cannot rename " + tmp); tmp.delete(); return false; }
+            paramPath = dst.getPath();
+        }
+        final String paramFile = paramPath;
+        final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger step = new java.util.concurrent.atomic.AtomicInteger();   // 0 waiting, 1 running, 2 too late (refused), 3 taken
+        a.ui.post(() -> {
+            try {
+                if (!step.compareAndSet(0, 1) || activeInstance != a || a.isFinishing()) return;
+                ExitWatch.stopped();
+                dev.peanuts.launch.PlayTime.flush(a);
+                dev.peanuts.Companion.stop();
+                synchronized (GameActivity.class) {
+                    if (saveLock != null) { try { saveLock.close(); } catch (Exception ignored) { /* the process ends: the lock goes with it */ } saveLock = null; saveLocked = null; }
+                }
+                android.content.Intent cur = a.getIntent();
+                String card = cur.getStringExtra("peanuts_list_id");
+                int display = a.getDisplay() != null ? a.getDisplay().getDisplayId() : android.view.Display.DEFAULT_DISPLAY;
+                String tid = cur.getStringExtra("title_id");
+                int from = -1;
+                try { if (tid != null) from = (int) (Long.parseUnsignedLong(tid, 16) & 0xF); } catch (NumberFormatException ignored) { /* unknown previous program */ }
+                android.content.Intent sw = new android.content.Intent(a, ProgramSwitchActivity.class)
+                        .putExtra("old_pid", android.os.Process.myPid())
+                        .putExtra("card_id", card == null || card.isEmpty() ? tid : card)
+                        .putExtra("game", cur.getStringExtra("game"))
+                        .putExtra("to_program", index)
+                        .putExtra("from_program", from)   // PEANUTS: DM_PREV_PROGRAM of the next program
+                        .putExtra("display_id", display);
+                if (paramFile != null) sw.putExtra("param_file", paramFile);
+                for (String k : new String[] {"no_pause", "show_when_locked"}) if (cur.getBooleanExtra(k, false)) sw.putExtra(k, true);
+                String who = cur.getStringExtra(dev.peanuts.users.WhoPlays.EXTRA);
+                if (who != null) sw.putExtra(dev.peanuts.users.WhoPlays.EXTRA, who);   // the same player: the next program opens the same user's save
+                if (display == android.view.Display.DEFAULT_DISPLAY || !dev.peanuts.Screens.startOn(a, sw, display)) a.startActivity(sw);
+                a.finish();
+                a.overridePendingTransition(0, 0);
+                step.set(3);
+            } catch (RuntimeException e) {
+                android.util.Log.w("nxnative", "ExecuteProgram: cannot start the relay", e);
+            } finally {
+                done.countDown();
+            }
+        });
+        boolean interrupted = false;
+        try { done.await(3, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) { interrupted = true; }
+        if (step.compareAndSet(0, 2)) {   // the screen's thread never ran it: refused, and it will not run later
+            if (interrupted) Thread.currentThread().interrupt();
+            deleteLaunchParam(paramFile);
+            return false;
+        }
+        // running: the UI thread's answer, however late; wait to the end even if this thread is interrupted, so a relay that starts never loses its parameter file
+        for (;;) {
+            try { done.await(); break; }
+            catch (InterruptedException ignored) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        boolean started = step.get() == 3;
+        if (!started) deleteLaunchParam(paramFile);   // refused, failed or timed out: no program will read it
+        return started;
+    }
+
+    private static void deleteLaunchParam(String path) {
+        if (path == null) return;
+        File f = new File(path);
+        if (!f.delete() && f.exists()) android.util.Log.w("nxnative", "ExecuteProgram: cannot delete " + f);
+    }
+
     // ---- The save's lock (SaveStore.Lock on <save>.lock): taken before the save is recovered and kept while this process lives, so a backup or restore of this save
     // never runs beside the game (SaveUi asks SaveStore.inUse); the process ending releases it ----
     /** Launch parameter files of earlier switches (oe-launch-*.bin in the cache), except the one this start reads; a file younger than 30 s may be a start's still on its way */
@@ -1487,7 +1574,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     /** Environment keys only the launcher sets: a line of env.txt, env-<id>.txt or the game's own lines that names one is refused (DM_SAVE: see allowSave) */
-    static final java.util.Set<String> PROTECTED = new java.util.HashSet<>(java.util.Arrays.asList("DM_SAVE", "DM_ROMFS", "DM_TEMP", "DM_ROOT", "DM_AOC_DIR", "DM_GUEST_VULKAN", "HOME"));   // PEANUTS: DM_GUEST_VULKAN is profile-selected.
+    static final java.util.Set<String> PROTECTED = new java.util.HashSet<>(java.util.Arrays.asList("DM_SAVE", "DM_ROMFS", "DM_TEMP", "DM_ROOT", "DM_AOC_DIR", "DM_GUEST_VULKAN", "DM_LAUNCH_PARAM", "DM_PREV_PROGRAM", "HOME"));   // PEANUTS: DM_GUEST_VULKAN is profile-selected; DM_LAUNCH_PARAM/DM_PREV_PROGRAM are set only by the relay (oe::ExecuteProgram).
     private final List<String> refused = new ArrayList<>();
     private String testSave;   // DM_SAVE from env-<id>.txt in the test app: a test run's own save folder (a copied seed), never the user's
 
