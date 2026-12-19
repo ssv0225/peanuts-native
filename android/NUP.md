@@ -48,7 +48,10 @@ folder beside `base/` and `update/`. A program's pack is made from the same `.nu
 android-pack` (the application's save and add-ons: pack.tsv's `application` row) and names each program's RomFS
 (`romfs_program`). Before any A64 parser or the rewriter reads a program's code, the ordinary Android packer checks
 `main.npdm`'s 64-bit instruction flag: an AArch32 program (Super Mario 3D All-Stars' program 3, Super Mario Galaxy) is
-refused with an error saying it needs its dedicated AArch32 path. The phone's own Prepare builds the programs too
+refused with an error saying it needs its dedicated AArch32 path. The dedicated prototype packer is
+`scripts/pack_android32.py <game>.nup --program <n>`: it packs a profile marked `arch 32` to
+`<program ID>-work/android-pack32` with the AArch32 loader artifacts, no shader library, and no readiness claim
+([arm.md](../docs/reference/arm.md)). The phone's own Prepare builds the programs too
 (`PackService.nextProgram`, `Ondevice.programDue`): after the game's own job, or when the game's own pack already fits, each
 program the app has a profile for and that has no pack in `packs/` or beside the game gets a job of its own (`Job.program`:
 the same steps on `program/<n>/`, `--program n`). The library keeps one card, the application's; each program pack has its
