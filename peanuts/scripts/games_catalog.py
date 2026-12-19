@@ -97,6 +97,8 @@ def build(root=ROOT, warn=print):
     games = []
     order = [t for t in rows if t in shipped] + [t for t in shipped if t not in rows]
     for t in order:
+        if int(t, 16) & 0xF and t[:-1] + '0' in shipped:   # another program of a listed game (android/NUP.md, Programs): it ships in the APK, its card is the application's
+            continue
         p = profile(root, t)
         if p is None:
             warn(f'catalog: {t} ships (release-titles.txt) but has no profile (dm/games/{t}/game.tsv); left out')

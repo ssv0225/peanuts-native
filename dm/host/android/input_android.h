@@ -4,6 +4,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "input_map.h"
 #define NXHOST_API __attribute__((visibility("default")))
 
@@ -83,6 +84,12 @@ NXHOST_API int nxhost_ctrl_state(char *buf, int n);
 enum { NXHOST_CTRL_CANCEL = 0, NXHOST_CTRL_OK = 1, NXHOST_CTRL_JOIN_TOUCH = 2 };
 NXHOST_API void nxhost_ctrl_button(int what);
 int android_controller_support(const void *arg, int *count);   // host-internal (front_android.c): -2 without a callback
+// ---- oe::ExecuteProgram: another program of the application ----
+// Optional. Called on a plain host thread after the host stopped audio and graphics: index is the program index (0 to 15), param/size the launch parameter's
+// bytes (NULL and 0 when none). Nonzero: the launcher took the switch and the host exits the process (_exit(0)); the next program reads the parameter from
+// DM_LAUNCH_PARAM. 0: audio and graphics resume and the game carries on
+typedef int (*nxhost_exec_program_fn)(void *ctx, int index, const void *param, size_t size);
+NXHOST_API void nxhost_exec_program_callback(nxhost_exec_program_fn fn, void *ctx);
 
 // ---- Lifecycle ----
 // event: 0 onPause, 1 onStop, 2 onStart (after onStop), 3 onResume, 4 pause, 5 continue. The app is suspended while it is stopped (1 until 2) or paused (4 until 5):

@@ -31,9 +31,10 @@ def have_zstd():
     except nup.Error: return False
 
 
-def npdm(tid):
+def npdm(tid, flags=1):
     d = bytearray(0x100)
     d[:4] = b'META'
+    d[0xC] = flags   # Is64BitInstruction: an AArch64 program (0: AArch32, refused by the Android packer)
     struct.pack_into('<II', d, 0x70, 0x80, 0x20)
     d[0x80:0x84] = b'ACI0'
     struct.pack_into('<Q', d, 0x90, tid)
@@ -77,6 +78,17 @@ def write_nup(src, out, *args):
     r = subprocess.run([sys.executable, str(REPO / 'dm/tools/nup_pack.py'), str(src), str(out), *args], capture_output=True, text=True)
     if r.returncode: raise AssertionError(r.stdout + r.stderr)
     return out
+
+
+def multi_dump(root):
+    """A multi-program folder dump: programs 0 to 3, each with its own base and update code and RomFS (the update's is the patched tree)."""
+    for q in range(4):
+        for v, sub in ((0, f'base/program/{q}'), (VER, f'updates/{VER}/program/{q}')):
+            d = root / sub
+            (d / 'exefs').mkdir(parents=True); (d / 'romfs').mkdir(parents=True)
+            (d / 'exefs/main').write_bytes(module(b'program%d-%s' % (q, b'base' if v == 0 else b'update')))
+            (d / 'exefs/main.npdm').write_bytes(npdm(TID + q))
+            (d / 'romfs/which.txt').write_text(f'{q}-' + ('base' if v == 0 else 'update'))
 
 
 class Fixture(unittest.TestCase):
@@ -254,6 +266,92 @@ class Tools(Fixture):
                          (TID, {VER: f'{self.nup}:update/{VER}'}, {DLC: f'{self.nup}:addon/{DLC:016x}/romfs'}))
         self.assertEqual(str(pack_dump.version_dir(self.nup, vers, 0)), f'{self.nup}:base')
         self.assertEqual(pack_dump.scan(self.dump)[0], app)
+
+    def test_multi_program_selectors_and_pack_dump(self):
+        # one .nup holding programs 0 to 3 (android/NUP.md, Programs): base/update and no selector stay program 0's, program/<n>/ names another program's
+        src = self.root / 'multi'; multi_dump(src)
+        nupf = write_nup(src, self.root / 'multi.nup', '--raw')
+        m = nup.open_nup(nupf)
+        self.assertEqual(m.programs(), [1, 2, 3])
+        self.assertEqual([p.selector for p in m.packages], ['base', f'update/{VER}', 'program/1/base', f'program/1/update/{VER}', 'program/2/base',
+                                                             f'program/2/update/{VER}', 'program/3/base', f'program/3/update/{VER}'])
+        self.assertEqual((m.default().selector, m.default_of(2).selector), (f'update/{VER}', f'program/2/update/{VER}'))
+        for q in range(4):
+            bsel, usel = ('base', f'update/{VER}') if q == 0 else (f'program/{q}/base', f'program/{q}/update/{VER}')
+            b, u = m.select(bsel), m.select(usel)
+            self.assertEqual((b.program, u.program), (q, q))
+            self.assertEqual((b.title_id & 0xF, u.title_id & 0xF), (q, q))
+            self.assertEqual(m.read(m.node(f'{bsel}/exefs/main')), module(b'program%d-base' % q))
+            self.assertEqual(m.read(m.node(f'{usel}/exefs/main')), module(b'program%d-update' % q))
+            self.assertEqual(m.read(m.node(f'{bsel}/romfs/which.txt')), f'{q}-base'.encode())
+            self.assertEqual(m.read(m.node(f'{usel}/romfs/which.txt')), f'{q}-update'.encode())
+        root = romfs.Path(f'{nupf}:')
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ['base', 'program', 'update'])
+        self.assertEqual([p.name for p in (root / 'program').iterdir()], ['1', '2', '3'])
+        self.assertTrue(romfs.Path(f'{nupf}:program/2/update/{VER}/exefs/main').is_file())
+        self.assertEqual(romfs.Path(f'{nupf}:program/3/base/romfs/which.txt').read_text(), '3-base')
+        app, vers, dlc = pack_dump.scan(nupf)
+        self.assertEqual((app, set(vers)), (TID, {VER}))
+        for q in range(4):
+            got = pack_dump.program_dir(nupf, q)
+            sel = f'update/{VER}' if q == 0 else f'program/{q}/update/{VER}'
+            self.assertEqual(got, (VER, romfs.Path(f'{nupf}:{sel}')))
+            self.assertEqual(pack_dump.program_id(got[1] / 'exefs/main.npdm'), TID + q)
+
+    def test_aarch32_refused_by_the_android_packer(self):
+        # ordinary Android packing rejects a 32-bit ARM program before any A64 parser or the rewriter: main.npdm's 64-bit flag clear, for the game and for --program n
+        try: import capstone, lz4.block   # noqa: F401  (pack_android.py checks them before any work)
+        except ImportError: self.skipTest('no capstone / lz4 (android/environment.yml)')
+        import pack_android
+        d = self.root / 'a32'
+        for q, sub in ((0, 'base'), (1, f'updates/{VER}/program/1')):
+            p = d / sub
+            (p / 'exefs').mkdir(parents=True); (p / 'romfs').mkdir(parents=True)
+            (p / 'exefs/main').write_bytes(module(b'a32%d' % q)); (p / 'exefs/main.npdm').write_bytes(npdm(TID + q, 0))
+            (p / 'romfs/which.txt').write_text(str(q))
+        for more in ([], ['--program', '1']):
+            argv = ['pack_android.py', str(d), *more, '--no-shaders']
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(pack_android, 'rewrite', side_effect=AssertionError('the rewriter ran')), \
+                 mock.patch.object(pack_android, 'dump_modules', side_effect=AssertionError('the A64 parser ran')), self.assertRaises(SystemExit) as cm:
+                pack_android.main()
+            self.assertIn('AArch32', str(cm.exception))
+
+    def test_android_pack_program_from_nup(self):
+        # pack_android.py --program 2 from one .nup holding programs 0 to 3: program 2's newest package is the code, program 0's newest RomFS stays named for MountRom
+        try: import capstone, lz4.block   # noqa: F401
+        except ImportError: self.skipTest('no capstone / lz4 (android/environment.yml)')
+        import pack_android
+        src = self.root / 'multi-pack'; multi_dump(src)
+        nupf = write_nup(src, self.root / 'Multi.nup', '--raw')
+        prof = self.root / 'profiles' / f'{TID + 2:016X}'; prof.mkdir(parents=True)
+        (prof / 'game.tsv').write_text(f'title_id\t{TID + 2:016X}\nprogram_id\t{TID + 2:016X}\nname\tMulti program 2\nmodules\tmain\n')
+        out = self.root / 'pack-multi-program'; self.addCleanup(shutil.rmtree, out, True)
+        def fake_rewrite(py, srcs, out, jobs, g, in_process=False, xmod=None):
+            for m, s in srcs.items():
+                (out / f'{m}.patched.bin').write_bytes(bytes(nso.read(str(pack_android.rewriter_src(s, out, m))).image)); (out / f'{m}.android.key').write_text('test\n')
+        argv = ['pack_android.py', str(nupf), '--program', '2', '--out', str(out), '--no-shaders', '--in-process']
+        with mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(self.root / 'profiles')}), mock.patch.object(sys, 'argv', argv), \
+             mock.patch.object(pack_android, 'rewrite', fake_rewrite), mock.patch('sys.stdout', io.StringIO()):
+            pack_android.main()
+        rows = (out / 'pack.tsv').read_text().splitlines()
+        for want in (f'title_id\t{TID + 2:016X}', 'program\t2', f'application\t{TID:016X}', f'romfs\tMulti.nup:program/2/update/{VER}/romfs',
+                     f'romfs_program\t0\tMulti.nup:update/{VER}/romfs', f'romfs_program\t2\tMulti.nup:program/2/update/{VER}/romfs'):
+            self.assertIn(want, rows)
+        self.assertEqual((out / 'main.patched.bin').read_bytes(), bytes(nso.load(module(b'program2-update')).image))
+        self.assertNotEqual((out / 'main.patched.bin').read_bytes(), bytes(nso.load(module(b'program0-update')).image))
+
+    def test_pack_dump_scan_program_n(self):
+        # a NUP file of one program of a multi-program application (nximport_cli nup --program 1): its main.npdm carries the program ID, the application's
+        # with 1 in its low byte, which is the game's ID; its add-ons keep the application's range, as a dump folder's do
+        src = self.root / 'Program1'; shutil.copytree(self.dump, src)
+        for npd in src.glob('**/exefs/main.npdm'): npd.write_bytes(npdm(TID + 1))
+        nup = write_nup(src, self.root / 'Program1.nup')
+        app, vers, dlc = pack_dump.scan(nup)
+        self.assertEqual((app, sorted(vers), sorted(dlc)), (TID + 1, [VER], [DLC]))
+        folder_app, _, folder_dlc = pack_dump.scan(src)
+        self.assertEqual((folder_app, sorted(folder_dlc)), (app, sorted(dlc)))   # the folder it was made from reads the same
+        for npd in src.glob('**/exefs/main.npdm'): npd.write_bytes(npdm(TID + 0x100))   # not a program index: still refused
+        with self.assertRaisesRegex(pack_dump.Error, 'is not a base title ID'): pack_dump.scan(write_nup(src, self.root / 'Bad.nup'))
 
     def test_pack_version_and_dlc_images_match_the_folder(self):
         out = self.root / 'packed'; self.addCleanup(shutil.rmtree, out, True)

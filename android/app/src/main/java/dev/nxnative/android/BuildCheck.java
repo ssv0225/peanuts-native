@@ -110,8 +110,19 @@ final class BuildCheck {
             File f = module(game, version, m);
             return new Mod(f, null, null, rel(game, f), null);
         }
-        if (version.startsWith("program/"))   // a program pack: a .nup holds program 0 only
-            return new Mod(null, null, null, version + "/exefs/" + m, "a .nup holds program 0 only; this pack's " + version + " is read from a dump folder");
+        if (version.startsWith("program/")) {   // PEANUTS: a program pack: program n's newest package of the .nup (NUP.md, Programs)
+            int prog;
+            try { prog = Integer.parseInt(version.substring(8)); } catch (NumberFormatException e) { prog = -1; }
+            try {
+                Nup n = Nup.open(game);
+                Nup.Pkg p = prog > 0 ? n.newestOf(prog) : null;
+                if (p == null) return new Mod(null, null, null, version + "/exefs/" + m, game.getName() + " has no " + version + " package: import the game again (every program goes into its .nup)");
+                String label = p.selector() + "/exefs/" + m;
+                return new Mod(null, n, n.lookup(p, "exefs/" + m), label, null);
+            } catch (IOException e) {
+                return new Mod(null, null, null, version + "/exefs/" + m, e.getMessage());
+            }
+        }
         long v;
         try { v = Long.parseLong(version); } catch (NumberFormatException e) { v = -1; }
         String sel = v < 0 ? "update/" + version : DumpLayout.selector(game, v, false), label = sel + "/exefs/" + m;

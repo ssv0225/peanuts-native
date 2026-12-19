@@ -142,6 +142,7 @@ DM_KBD	developer	Game			text			both
 DM_KBD_PLAYER	internal	Game			text			both						Mac or iOS only
 DM_KEYS	developer	Input			text			both						
 DM_LANG	advanced	Game	Game language		toggle			game		Game settings > Game language				
+DM_LAUNCH_PARAM	internal	Game			text			both						Set by the launcher (oe::ExecuteProgram)
 DM_LAUNCHER	internal	Game			text			both						Mac or iOS only
 DM_LINK_VTICK	internal	Game			text			both						Mac or iOS only
 DM_LOADHASH	developer	Diagnostics			text			both						
@@ -338,6 +339,7 @@ DM_PRESENT_LATENCY	developer	Performance			text			both
 DM_PRESENT_LINK	developer	Performance			text			both						
 DM_PRESENT_SNAP	developer	Performance			text			both						
 DM_PRESENT_UPSCALE	internal	Performance			text			both						Mac or iOS only
+DM_PREV_PROGRAM	internal	Diagnostics			text			both						set by the launcher on a program switch
 DM_PROBE	internal	Diagnostics			text			both						Mac or iOS only
 DM_PROBE_ALL	developer	Diagnostics			text			both						
 DM_PROBE_DUMP	developer	Diagnostics			text			both						

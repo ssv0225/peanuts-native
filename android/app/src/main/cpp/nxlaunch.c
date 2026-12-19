@@ -84,6 +84,7 @@ void nxhost_fps_hold60_set(int on);   // hle_fpslock.c: a steps framework held a
 #pragma weak nxhost_ctrl_callback
 #pragma weak nxhost_ctrl_state
 #pragma weak nxhost_ctrl_button
+#pragma weak nxhost_exec_program_callback
 #pragma weak nxhost_web_callback
 #pragma weak nxhost_web_message
 #pragma weak nxhost_web_ended
@@ -306,6 +307,37 @@ static void ctrl_setup(JNIEnv *env) {
     g_cs_class = (*env)->NewGlobalRef(env, k); g_cs_changed = m;
     nxhost_ctrl_callback(ctrl_changed, NULL);
 }
+// ---- oe::ExecuteProgram (hle_oe.c nxhost_exec_program_callback): another program of the application in a new process ----
+// Called on a plain host thread after the host stopped audio and graphics: GameActivity.executeProgram(index, parameter) starts the relay that waits for this
+// process to end and then starts the program. Accepted, the run's exit record says "stopped" (no unexpected-exit notice) and the log is flushed before the host
+// exits; refused or failed, 0, and the game carries on
+static jclass g_ep_class; static jmethodID g_ep_exec;
+static int exec_program_cb(void *ctx, int index, const void *param, size_t size) {
+    (void)ctx;
+    JNIEnv *env = NULL;
+    JavaVMAttachArgs a = {JNI_VERSION_1_6, "nxexecprog", NULL};
+    if (!g_vm || (*g_vm)->AttachCurrentThread(g_vm, &env, &a) != JNI_OK) { fprintf(stderr, "[RED] [nxlaunch] ExecuteProgram: cannot attach to the VM\n"); return 0; }
+    jbyteArray arr = NULL;
+    if (param && size > 0 && (arr = (*env)->NewByteArray(env, (jsize)size))) (*env)->SetByteArrayRegion(env, arr, 0, (jsize)size, (const jbyte *)param);
+    int ok = (*env)->CallStaticBooleanMethod(env, g_ep_class, g_ep_exec, (jint)index, arr) == JNI_TRUE;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); ok = 0; }
+    if (arr) (*env)->DeleteLocalRef(env, arr);
+    (*g_vm)->DetachCurrentThread(g_vm);
+    if (!ok) return 0;
+    if (!atomic_exchange(&g_exit_written, 1)) exit_append("state=stopped\n", 14);
+    fflush(stdout); fflush(stderr);
+    struct timespec ts = {0, 50000000};   // the log thread copies the last lines to logcat
+    nanosleep(&ts, NULL);
+    return 1;
+}
+static void exec_program_setup(JNIEnv *env) {
+    if (!nxhost_exec_program_callback) return;
+    jclass k = (*env)->FindClass(env, "dev/nxnative/android/GameActivity");
+    jmethodID m = k ? (*env)->GetStaticMethodID(env, k, "executeProgram", "(I[B)Z") : NULL;
+    if (!m || (!g_vm && (*env)->GetJavaVM(env, &g_vm) != JNI_OK)) { (*env)->ExceptionClear(env); fprintf(stderr, "[RED] [nxlaunch] ExecuteProgram: no GameActivity.executeProgram: the game stays in this program\n"); return; }
+    g_ep_class = (*env)->NewGlobalRef(env, k); g_ep_exec = m;
+    nxhost_exec_program_callback(exec_program_cb, NULL);
+}
 
 // ---- Offline HTML pages (nxhost_web_callback): WebPause opens the WebView on the UI thread and returns at once; the page's messages and its end come back through
 // Native.webMessage / webEnded / webFailed. Each call from a guest thread goes on a thread of this shim attached for the call, as the applets' calls do ----
@@ -454,6 +486,7 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_start(JNIEnv *env, jclas
     user_select_setup(env);
     ctrl_setup(env);
     web_setup(env);
+    exec_program_setup(env);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, HOST_STACK);
     pthread_t t; int r = pthread_create(&t, &a, host_thread, NULL); pthread_attr_destroy(&a);
     if (r) { fprintf(stderr, "[nxlaunch] cannot start the host thread: %s\n", strerror(r)); return -3; }

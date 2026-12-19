@@ -98,6 +98,16 @@ final class Job {
      *  PackService's "rewrite" case appends this (split on "\n") to its own argv when non-empty. */
     synchronized String modArgs() { return o.optString("mod_args", ""); }
 
+    /** PEANUTS: program n &gt; 0 of a .nup's multi-program application (NUP.md, Programs: pack_android.py --program n), 0 for the game's own build */
+    synchronized int program() { return o.optInt("program", 0); }
+
+    /** PEANUTS: a new job for program n of a .nup (DumpCheck.checkProgram), its pack the app's packs/&lt;program ID&gt; (Edition.program finds it there) */
+    static Job createProgram(DumpCheck.Result r, int n, File appPack) throws JSONException {
+        Job j = create(r, appPack);
+        j.o.put("program", n);
+        return j;
+    }
+
     synchronized void modArgs(String joinedArgv) throws JSONException { o.put("mod_args", joinedArgv); }
 
     /** Skips split/shaders for this job (marks both done) and points its shader cache at the normal pack's own library, the same shape as adopt()'s

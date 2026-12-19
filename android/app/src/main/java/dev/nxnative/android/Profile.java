@@ -732,7 +732,10 @@ final class Profile {
      */
     static String missing(String titleId, String name) {
         if (of(titleId) != null) return null;
-        Profile other = otherPrograms(titleId).isEmpty() ? null : otherPrograms(titleId).get(0);
+        Profile other = null;
+        for (Profile p : otherPrograms(titleId)) {
+            if (titleId != null && titleId.startsWith("01") && p.titleId.startsWith("04")) { other = p; break; }   // PEANUTS: only a Switch 2 Edition (04... beside 01...) asks for an Edition upgrade re-dump; a Switch 1 multi-program application's other program does not
+        }
         if (other != null)   // a dump of the game alone, whose other program (a Switch 2 Edition) this APK runs: say what the dump lacks (Pack.playableIdOf)
             return "These game files hold only the Switch game. This app version runs " + other.name + ", which they do not hold. Dump the game again with its "   // PEANUTS: build text in the player's words (0.1.8)
                     + "Nintendo Switch 2 Edition upgrade, then add the new game files.";

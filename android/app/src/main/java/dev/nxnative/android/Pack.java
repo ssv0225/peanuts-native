@@ -98,11 +98,26 @@ final class Pack {
 
     /**
      * A program pack's DM_ROMFS_PROGRAM_&lt;i&gt; values for a dump folder: each romfs_program row's folder (relative to the dump, as pack_android.py writes it) when
-     * it is there; empty for another pack or a .nup (which holds program 0 only)
+     * it is there; for a .nup (PEANUTS: NUP.md, Programs), each row's package of this .nup when it has it with a RomFS (&lt;the .nup&gt;:&lt;selector&gt;/romfs);
+     * empty for another pack
      */
     Map<Integer, String> romfsProgramPaths(File game) {
         Map<Integer, String> out = new LinkedHashMap<>();
-        if (program == 0 || Nup.isNup(game)) return out;
+        if (program == 0) return out;
+        if (Nup.isNup(game)) {
+            try {
+                Nup n = Nup.open(game);
+                for (Map.Entry<Integer, String> e : romfsProgram.entrySet()) {
+                    Nup.Ref r;
+                    try { r = Nup.parse(e.getValue()); } catch (IllegalArgumentException x) { continue; }
+                    Nup.Pkg p = r == null || r.selector == null ? null : n.find(r.selector);
+                    if (p != null && p.romfsDir != Nup.NONE) out.put(e.getKey(), Nup.spec(game, r.selector, "romfs"));
+                }
+            } catch (IOException x) {
+                // unreadable: the host goes without them, as for a missing folder
+            }
+            return out;
+        }
         for (Map.Entry<Integer, String> e : romfsProgram.entrySet()) {
             File d = new File(game, e.getValue());
             if (d.isDirectory()) out.put(e.getKey(), d.getPath());
@@ -439,7 +454,7 @@ final class Pack {
      * identical code, so the pack plays it as it is; another build is not found here, and BuildCheck refuses it
      */
     String gameVersion(File game) {
-        if (program > 0) return programSelector();   // a program pack: its program/<n> folder (BuildCheck.module reads it), not one of program 0's versions
+        if (program > 0) return programSelector();   // a program pack: its program/<n> folder or .nup packages (BuildCheck.mod reads them), not one of program 0's versions
         long v = DumpLayout.versionWith(game, BuildCheck.builds(this));
         return v >= 0 ? String.valueOf(v) : version;
     }

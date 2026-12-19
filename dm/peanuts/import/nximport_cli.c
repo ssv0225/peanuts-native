@@ -1,8 +1,9 @@
 // nximport_cli — a test driver for libnximport (not shipped in the APK).
 //   nximport_cli [--keys prod.keys] probe <nsp|xci|nsz|xcz>...
 //   nximport_cli [--keys prod.keys] icon <nsp|xci|nsz|xcz> <title id|-> <out.png>
-//   nximport_cli [--keys prod.keys] nup [--keep-base] <out.nup> <base title id> <nsp|xci|nsz|xcz>...   (Ctrl-C stops it: no .nup, nothing left behind;
-//     --keep-base also writes the base package when an update carries the whole game)
+//   nximport_cli [--keys prod.keys] nup [--keep-base] [--program <n>] <out.nup> <base title id> <nsp|xci|nsz|xcz>...   (Ctrl-C stops it: no .nup, nothing left behind;
+//     --keep-base also writes the base package when an update carries the whole game; --program n takes program n of a multi-program application,
+//     a game of its own, instead of program 0: probe lists a title's programs)
 //   nximport_cli [--keys prod.keys] check <nsp|xci|nsz|xcz>...  (every NCZ rebuilt and checked against its name and its CNMT, every plain NCA read whole against
 //     its own hash layers, an update's RomFS when its base is among the files; nothing is written)
 //   nximport_cli [--keys prod.keys] fonts <firmware dir> <out dir>
@@ -158,6 +159,11 @@ int main(int argc, char **argv) {
             printf("%s  (%d title%s, %.2fs)\n", argv[a], n, n == 1 ? "" : "s", now() - t);
             for (int i = 0; i < n && i < 32; i++) printf("  title %s  app %s  kind %s  version %u  name \"%s\"  publisher \"%s\"\n", info[i].title_id, info[i].app_id, info[i].kind == 0 ? "base" : info[i].kind == 1 ? "update" : "dlc", info[i].version, info[i].name, info[i].publisher);
             for (int i = 0; i < n && i < 32; i++) printf("  size %s  %llu  unpack %llu  check %llu\n", info[i].title_id, info[i].size, info[i].unpack, info[i].check);
+            for (int i = 0; i < n && i < 32; i++) if (info[i].programs & (info[i].programs - 1)) {   // more than one program: a multi-program application
+                printf("  programs %s ", info[i].title_id);
+                for (int b = 0; b < 32; b++) if (info[i].programs >> b & 1) printf(" %d", b);
+                printf("  (one game each: nup --program <n>; 0 is read by default)\n");
+            }
         }
         return 0;
     }
@@ -167,7 +173,11 @@ int main(int argc, char **argv) {
         printf("wrote %s\n", argv[a + 2]); return 0;
     }
     if (!strcmp(cmd, "nup")) {
-        if (a < argc && !strcmp(argv[a], "--keep-base")) { nximport_set_keep_base(1); a++; }
+        for (;;) {
+            if (a < argc && !strcmp(argv[a], "--keep-base")) { nximport_set_keep_base(1); a++; }
+            else if (a + 1 < argc && !strcmp(argv[a], "--program")) { char *e; long p = strtol(argv[a + 1], &e, 10); if (*e || p < 0 || p > 255) { fprintf(stderr, "--program takes 0 to 255\n"); return 2; } nximport_set_program((int)p); a += 2; }
+            else break;
+        }
         if (a + 3 > argc) return 2;
         const char *out = argv[a], *tid = argv[a + 1]; const char **in = (const char **)argv + a + 2; int n = argc - a - 2;
         t0 = now(); signal(SIGINT, on_int);
