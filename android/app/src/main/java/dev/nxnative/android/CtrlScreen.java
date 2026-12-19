@@ -44,6 +44,9 @@ final class CtrlScreen {
     /** Back: cancels the screen while it shows; false when it does not */
     static boolean back() { if (!open) return false; Native.ctrlButton(0); return true; }
 
+    /** Whether the join screen is up: the host takes the pad keys then, so the offline page must not (GameActivity.dispatchKeyEvent). */
+    static boolean showing() { return open; }
+
     private static String state() { byte[] b = Native.ctrlState(); return b == null ? "closed" : new String(b, StandardCharsets.UTF_8); }
 
     private static void sync() {   // UI thread

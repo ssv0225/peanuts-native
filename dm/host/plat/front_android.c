@@ -4,6 +4,7 @@
 #include "../dm.h"
 #include "../front.h"
 #include "../android/input_android.h"
+#include "../android/web_android.h"
 #include "../../gfx/vk_android/vk_android.h"   // PEANUTS: prepare cold pipelines before guest entry
 #include <malloc.h>
 #include <stdatomic.h>
@@ -27,6 +28,28 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 int front_user_select(const char *const *names, const int *offered, int n, int def) { return android_user_select(names, offered, n, def); }
 // Controller applet (front.h): the launcher's join screen over the game (input_android.c, GameActivity's CtrlScreen); -2 without its callback (the host answers at once)
 int front_controller_support(const void *arg, int *count) { return android_controller_support(arg, count); }
+// Offline HTML pages (front.h): the launcher's WebView (web_android.h, WebPause.java). Called from guest threads; the launcher accepts the request and works on its
+// UI thread, so open succeeds when it was taken, not when the WebView exists (a construction or load failure arrives as dm_web_failed through nxhost_web_failed)
+static nxhost_web_open_fn _Atomic g_web_open;
+static nxhost_web_show_fn _Atomic g_web_show;
+static nxhost_web_send_fn _Atomic g_web_send;
+static nxhost_web_close_fn _Atomic g_web_close;
+static void *_Atomic g_web_ctx;
+void nxhost_web_callback(nxhost_web_open_fn open, nxhost_web_show_fn show, nxhost_web_send_fn send, nxhost_web_close_fn close, void *ctx) {
+    atomic_store(&g_web_ctx, ctx); atomic_store(&g_web_close, close); atomic_store(&g_web_send, send);
+    atomic_store(&g_web_show, show); atomic_store(&g_web_open, open);
+    LOG("web: the page goes to the launcher's web view%s", open ? "" : " (none: the stand-in answers)");
+}
+int front_web_open(const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *o) {
+    nxhost_web_open_fn fn = atomic_load(&g_web_open);
+    return fn ? fn(atomic_load(&g_web_ctx), dir, path, callback, hidden, o) : -1;
+}
+void front_web_show(void) { nxhost_web_show_fn fn = atomic_load(&g_web_show); if (fn) fn(atomic_load(&g_web_ctx)); }
+void front_web_send(const char *msg, size_t n) { nxhost_web_send_fn fn = atomic_load(&g_web_send); if (fn) fn(atomic_load(&g_web_ctx), msg, n); }
+void front_web_close(void) { nxhost_web_close_fn fn = atomic_load(&g_web_close); if (fn) fn(atomic_load(&g_web_ctx)); }
+void nxhost_web_message(const char *msg, size_t n) { dm_web_message(msg, n); }
+void nxhost_web_ended(uint32_t reason, const char *url) { dm_web_ended(reason, url); }
+void nxhost_web_failed(const char *why) { dm_web_failed(why); }
 int main(int argc, char **argv);
 // The launcher (android/app) calls this on a thread of its own with an 8 MB stack, which is not attached to ART. Heap pointer tagging goes off first: Bionic's malloc hands
 // out pointers with a tag in the top byte (0xb4) since Android 11, and the host gives malloc'd blocks to the guest (its TLS and thread-local region, the libc passthrough),
