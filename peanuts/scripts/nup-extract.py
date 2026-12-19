@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # Unpacks a .nup into a dump folder in the layout scripts/pack_dump.py reads, for the tools that take only a dump folder (scripts/build_ipa_from_nsp.py's
 # survey and provisional profile, dm/gfx/tools/shader_split.py): a new game's first steps (peanuts/docs/NEW-GAME.md). The .nup is only read.
-#   base package       <out>/base/exefs, <out>/base/romfs
-#   update packages    <out>/updates/<version>/exefs, romfs
+#   base package       <out>/base/exefs, <out>/base/romfs, <out>/base/html (program 0), or <out>/base/program/<n>/... for program n > 0
+#   update packages    <out>/updates/<version>/exefs, romfs, html (program 0), or <out>/updates/<version>/program/<n>/... for program n > 0
 #   add-on packages    <out>/dlc/<add-on title ID>/<version>/romfs
 #   nup-extract.py "Game [01006B601380E000][v0].nup" "<work dir>/dump"
 #   nup-extract.py "Game.nup" "<work dir>/dump" --exefs-only      the code modules alone (MBs, not GBs): enough to read build IDs, not for the survey
@@ -25,10 +25,11 @@ def die(msg): sys.exit(f'[RED] {msg}')
 
 
 def target(p):
-    """The folder of package p in the dump layout"""
+    """The folder of package p in the dump layout: program 0 keeps the flattened base/ and updates/<version>/ paths; program n > 0 goes
+    under base/program/<n>/ and updates/<version>/program/<n>/ so the programs' trees never overwrite each other"""
     kind = nup.KINDS.get(p.kind)
-    if kind == 'base': return Path('base')
-    if kind == 'update': return Path('updates') / str(p.version)
+    if kind == 'base': return Path('base') / (Path('program') / str(p.program) if p.program else Path())
+    if kind == 'update': return Path('updates') / str(p.version) / (Path('program') / str(p.program) if p.program else Path())
     if kind == 'addon': return Path('dlc') / f'{p.title_id:016X}' / str(p.version)
     return None
 
@@ -55,9 +56,11 @@ def main(argv=None):
             print(f'skipped {p!r}: not a base, update or add-on package')
             continue
         root = ('pkg', p.index)
-        for section in ('exefs',) if a.exefs_only else ('exefs', 'romfs'):
+        # --exefs-only and --heads leave the html trees out (--heads is only for the survey: exefs and RomFS)
+        sections = ('exefs',) if a.exefs_only else ('exefs', 'romfs') if a.heads else ('exefs', 'romfs', 'html')
+        for section in sections:
             try: k = n.find(section, root)
-            except FileNotFoundError: continue   # an add-on has no exefs
+            except FileNotFoundError: continue   # an add-on has no exefs, a package with no HtmlDocument has no html
             for d, _, files in n.walk(k):
                 dest = tmp / rel / section / d
                 dest.mkdir(parents=True, exist_ok=True)

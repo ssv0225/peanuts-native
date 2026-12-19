@@ -81,7 +81,7 @@ static int check(const char *path) {
     nx_ncz_thread_done();
     if (seen) printf("%s: %d compressed NCA%s, %s\n", path, seen, seen == 1 ? "" : "s", bad ? "DAMAGED" : "all good");
     ncz_seen += seen;
-    free(ts); nx_container_close(&c); return bad;
+    nx_titles_free(ts, nt); nx_container_close(&c); return bad;
 }
 
 // A plain NCA's sections read whole against their own hash layers, as the import checks them (nx_sec_verify, issue #561): every block of each section's data
@@ -131,7 +131,7 @@ static int check_plain(char **paths, int np) {
         if (t->kind == 0 && nb < np * 8) { bases[nb] = n; base_tid[nb++] = t->title_id; } else nx_nca_close(&n);   // a base stays open for its updates
     }
     for (int b = 0; b < nb; b++) nx_nca_close(&bases[b]);
-    for (int i = 0; i < np; i++) { free(ts[i]); nx_container_close(&c[i]); }
+    for (int i = 0; i < np; i++) { nx_titles_free(ts[i], nt[i]); nx_container_close(&c[i]); }
     if (seen || !ncz_seen) printf("%d plain NCA%s, %s\n", seen, seen == 1 ? "" : "s", bad ? "DAMAGED" : seen ? "all good" : "nothing to check");
     free(c); free(ts); free(nt); free(bases); free(base_tid); return bad || (!seen && !ncz_seen);
 }

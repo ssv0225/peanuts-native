@@ -118,20 +118,21 @@ static int64_t index_differs(const romfs_img *a, const romfs_img *b) {
 }
 
 // ---- 1: the importer alone. The update's RomFS section of a game, opened the way the run-time reader opens it
-typedef struct { NxContainer bc, uc; NxTitle *bt, *ut; NxNca base, upd; int sec; } Sect;
+typedef struct { NxContainer bc, uc; NxTitle *bt, *ut; int nbt, nut; NxNca base, upd; int sec; } Sect;
 static int sect_open(Sect *s, const FxGame *g, int by_fd) {
     int nb, nu, bfd = -1, ufd = -1; memset(s, 0, sizeof *s);
     if (by_fd) { bfd = open(g->base, O_RDONLY); ufd = open(g->upd, O_RDONLY); }
     if (nx_container_open_rt(&s->bc, g->base, bfd) || nx_container_open_rt(&s->uc, g->upd, ufd)) return -1;
     if (by_fd) { close(bfd); close(ufd); }   // the containers read their own duplicates
     if (nx_container_titles(&s->bc, &s->bt, &nb) || nx_container_titles(&s->uc, &s->ut, &nu)) return -1;
+    s->nbt = nb; s->nut = nu;
     char nm[48]; snprintf(nm, sizeof nm, "%s.nca", s->bt[0].program); if (nx_nca_open(&s->base, &s->bc, nx_container_find(&s->bc, nm)) || !s->base.key_ok) return -1;
     snprintf(nm, sizeof nm, "%s.nca", s->ut[0].program); if (nx_nca_open(&s->upd, &s->uc, nx_container_find(&s->uc, nm)) || !s->upd.key_ok) return -1;
     s->sec = nx_nca_find_section(&s->upd, NX_FS_ROMFS);
     if (nx_nca_set_base(&s->upd, s->sec, &s->base, nx_nca_find_section(&s->base, NX_FS_ROMFS))) return -1;
     return nx_sec_share(&s->upd, s->sec);
 }
-static void sect_close(Sect *s) { nx_nca_close(&s->upd); nx_nca_close(&s->base); free(s->bt); free(s->ut); nx_container_close(&s->bc); nx_container_close(&s->uc); }
+static void sect_close(Sect *s) { nx_nca_close(&s->upd); nx_nca_close(&s->base); nx_titles_free(s->bt, s->nbt); nx_titles_free(s->ut, s->nut); nx_container_close(&s->bc); nx_container_close(&s->uc); }
 typedef struct { Sect *s; const FxBuf *img; int reads, bad, hot; uint64_t seed; } SectJob;
 static void *sect_run(void *arg) {   // random ranges of the data level against the image; hot: all inside one small window, so every thread wants the same entries
     SectJob *j = arg; uint8_t *buf = malloc(300000); t_rng = j->seed;

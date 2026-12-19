@@ -461,7 +461,7 @@ fail:
     if (has_base_prog) nx_nca_close(&base_prog);
     if (src) {
         for (int i = 0; i < n_inputs; i++) {
-            free(src[i].ts);
+            nx_titles_free(src[i].ts, src[i].n);
             nx_container_close(&src[i].c);
         }
         free(src);
@@ -551,7 +551,7 @@ void nximport_romfs_close(NxRomfs *r) {
     if (r->has_upd) nx_nca_close(&r->upd);
     if (r->has_base) nx_nca_close(&r->base);
     for (int i = 0; i < r->nc; i++) {
-        free(r->ts[i]);
+        nx_titles_free(r->ts[i], r->nts[i]);
         nx_container_close(&r->c[i]);
     }
     free(r->e);

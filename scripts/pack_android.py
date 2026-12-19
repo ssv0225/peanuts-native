@@ -13,6 +13,8 @@
 #   scene_res/<preset>/<RomFS path>, scene_res.tsv   for a profile with scene_scale_palette rows: the game's dynamic resolution palette rewritten, one RomFS overlay folder per
 #                scene_scale row and per res_preset row with a floor or fixed scene (dm/tools/scene_res.py), which the launcher's Resolution passes as DM_ROMFS_OVERLAY; made from the dump's own RomFS
 #   cheats/<build>.txt   the profile's Atmosphère-format cheat files (game.tsv cheats rows; place_cheats), for the launcher's Game settings › Cheats; not in the rewrite key
+#   html/        the selected package's offline HtmlDocument tree (its exact html/ folder, never the base's when an update is selected); mirrors the source's files and
+#                removes stale ones, and is absent when the package has no html/ tree; GameActivity passes it as DM_HTML (android/NUP.md, docs/reference/services.md)
 # The RomFS is not in the pack (the app gives the host <game folder>/<romfs> as DM_ROMFS) and neither is anything else of the dump but the rewritten code.
 # The game may be a NUP file instead of a folder (android/NUP.md): its packages are read in place (pack_dump.scan, dm/tools/nup.py), the modules and the RomFS are
 # named `<name>.nup:update/<version>/...` (or `:base/...`), the DLC `<name>.nup:addon/<title ID>/romfs`, and pack.tsv's paths are relative to the folder holding the file.
@@ -1276,6 +1278,38 @@ def variant_overlays(g, romfs, out, ids):
 # PEANUTS end
 
 
+def place_html(folder, vers, ver, program, out):
+    """Mirror the selected package's exact html/ tree into <out>/html/ (pack_dump.html_dir: path-backed or DM_NUP_FD descriptor-backed .nup, or a
+    folder dump), removing <out>/html/ when the source package has no such tree. The tree is made in <out>/html.partial and swapped in, so a pack
+    never keeps an old page or a document the selected package lost. Returns the number of files copied (0 when there is no html tree)."""
+    def remove(p):
+        if p.is_symlink() or p.is_file(): p.unlink()
+        elif p.is_dir(): shutil.rmtree(p)
+    src = pack_dump.html_dir(folder, vers, ver, program)
+    dst = out / 'html'; tmp = out / 'html.partial'; old = out / 'html.old'
+    remove(tmp); remove(old)
+    if src is None or not src.is_dir(): remove(dst); return 0
+    n = 0
+    try:
+        tmp.mkdir(parents=True)
+        for p in sorted(src.rglob('*'), key=lambda x: x.relative_to(src).as_posix()):
+            rel = p.relative_to(src)
+            if p.is_dir(): (tmp / rel).mkdir(parents=True, exist_ok=True)
+            elif p.is_file():
+                (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+                with pack_dump.romfs.open(str(p), 'rb') as r, open(tmp / rel, 'wb') as w: shutil.copyfileobj(r, w, 1 << 22)
+                n += 1
+        if dst.exists() or dst.is_symlink(): os.replace(dst, old)
+        try: os.replace(tmp, dst)
+        except BaseException:
+            if old.exists() or old.is_symlink(): os.replace(old, dst)
+            raise
+        remove(old)
+    except BaseException:
+        remove(tmp); raise
+    return n
+
+
 def work_dir(out, app):
     """The work folder the shader split and library cache go to (android-shaders/): the pack's own <title ID>-work, so a pack folder picked elsewhere (--out) takes
     the extracted shaders with it instead of leaving them beside the game. The default pack, <game folder>/../<title ID>-work/android-pack, gives the same folder as before"""
@@ -1472,6 +1506,8 @@ def main():
             finally: shutil.rmtree(out / '.nup-src', ignore_errors=True)   # the module copies a NUP game's rewrite read (rewriter_src)
             place_nros(work / 'android-nro' if nros.keys() - modnros.keys() else None, out, modnro_rows)   # PEANUTS: modnro_rows
         if a.code_only: print(f'done: the modules in {out} (--code-only: pack.tsv and the shaders unchanged)'); return
+        html_files = place_html(folder, vers, ver, a.program, out)
+        if html_files: print(f'  offline pages: {html_files} files in {out / "html"}', flush=True)
         if a.keep_code:
             coll = collected_nros(folder.parent / f'{app:016X}-work')   # the collected NROs the keys were made from, when this machine collected them
             upgrade_keys(srcs | {n: coll / f'{n}.nro' for n in pack_nros(out) if coll and (coll / f'{n}.nro').is_file()} | mod_nros(a.mod_nro)[0], out, g, xmod_files)   # PEANUTS: | the mods' NROs   # PEANUTS: xmod_files. Before the copy below replaces the game.tsv an earlier key was made with (a rewrite run did it in rewrite)
