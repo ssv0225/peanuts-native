@@ -64,7 +64,7 @@ public final class Screens {
      * Starts intent in a task of its own on display id, when that display is still there and Android allows the start on it. False: nothing was started,
      * and the caller starts it as before. GameReturn takes this way too, so the app's icon brings a game back to the display it was started on.
      */
-    static boolean startOn(Activity launcher, Intent intent, int id) {
+    public static boolean startOn(Activity launcher, Intent intent, int id) {
         Intent there = new Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         try {
             DisplayManager dm = launcher.getSystemService(DisplayManager.class);

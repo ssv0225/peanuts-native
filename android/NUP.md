@@ -52,7 +52,10 @@ refused with an error saying it needs its dedicated AArch32 path. The phone's ow
 (`PackService.nextProgram`, `Ondevice.programDue`): after the game's own job, or when the game's own pack already fits, each
 program the app has a profile for and that has no pack in `packs/` or beside the game gets a job of its own (`Job.program`:
 the same steps on `program/<n>/`, `--program n`). The library keeps one card, the application's; each program pack has its
-own host and `build` rows (`BuildCheck.mod` reads the selected program's package).
+own host and `build` rows (`BuildCheck.mod` reads the selected program's package). On the phone, `oe::ExecuteProgram(n)`
+starts the card's game with program n's pack (`Edition.program`, from the app's `packs/<program ID>` or beside the game) in
+a new process, and leaving program n (`oe::ExecuteProgram(0)` or its `ExitProcess`) starts program 0 again. The next program receives the launch
+parameter bytes through `DM_LAUNCH_PARAM` (a file path the host reads once in `TryPopLaunchParameter`) and the previous program index as `DM_PREV_PROGRAM`.
 
 A package stands where a package folder of a folder dump would (`base/`, `updates/<v>/`, `dlc/<tid>/<n>/`), and a path inside
 it may follow the selector, as inside that folder: `game.nup:update/458752/romfs`, `game.nup:update/458752/exefs/main`,

@@ -140,6 +140,7 @@ DM_KBD	switch	`=<text>`: the system keyboard returns that text as OK without sho
 DM_KBD_PLAYER	switch	`own` makes the Mac keyboard player 1 on its own, with controllers from player 2 on (by default the first controller shares player 1 with the keyboard)
 DM_KEYS	switch	Scripted input: `<seconds or f<frame>>:<key>[+key][~hold or ~f<frames>][*count/interval],…` presses buttons, sticks, touches and `Shake` at those times; `=@<file>` reads the steps from the file
 DM_LANG	player	Game language as a language code (default `en-US`): a console code (`ja`, `en-US`, `en-GB`, `fr`, `fr-CA`, `de`, `it`, `es`, `es-419`, `nl`, `pt`, `pt-BR`, `ru`, `ko`, `zh-Hans`, `zh-Hant`, `pl`, `th`) or a BCP-47 tag mapped to one (`fr-FR` is `fr`; `hle_oe.c` `dm_lang_code`); the Android launcher sets the phone's language or Game settings › Game language, the iOS app the one the IPA was packed with
+DM_LAUNCH_PARAM	path	The launch parameter `oe::TryPopLaunchParameter` hands over once: the file's bytes (1 to 4096); unset, empty or `none` is no parameter. The Android launcher sets it on the program that `oe::ExecuteProgram` started (a file in its cache)
 DM_LAUNCHER	switch	`0` skips the iOS settings screen or the Mac settings window and starts the game at once, with the saved choices (on the Mac also `--no-launcher`)
 DM_LINK_VTICK	switch	`0` keeps the system's display-link rate on 144 or 165 Hz Mac screens; by default the link counts only the refreshes nearest a steady 1/60 s clock
 DM_LOADHASH	diagnostic	`=1` logs an address-independent SHA-256 per module after loading
@@ -332,6 +333,7 @@ DM_PRELOAD	diagnostic	Set: on the Mac, runs the host's early background loading 
 DM_PRESENT_FIFO	switch	`0` makes the display link take the newest queued frame each tick, as before; by default it shows frames in order, at most one tick behind
 DM_PRESENT_HZ	switch	`=<N>`: the frequency of presentation pacing (default 60); `0` means no frame limit and is for performance profiling only
 DM_PRESENT_INTERVAL	switch	`display` presents one frame per display-link tick whatever interval the game sets; `game` follows the game's present interval (default: the profile's `present_interval`)
+DM_PREV_PROGRAM	switch	`<n>` (Android, set by the launcher) the program index of a multi-program application that started this one, which `oe::GetPreviousProgramIndex` returns (default -1, none; `hle_oe.c`)
 DM_PRESENT_LATENCY	switch	`=1` or `2`: overrides the display link's preferred frame latency for every screen and window mode; larger positive values use 2 (default 2 in variable-refresh fullscreen, 1 otherwise)
 DM_PRESENT_LINK	switch	Present pacing: `0` acquires the drawable itself, `1` (the default) presents on a 60 Hz display link, `2` uses a 120 Hz display link with a frame every other tick
 DM_PRESENT_SNAP	player	`=<n>`: present snapshots, a ring of n host textures (2 to 4; `1` = 2) the presents are copied to so the game's swapchain texture is free at once; `0` off (default: the profile's `present_snap`)

@@ -107,6 +107,8 @@
                 <data android:pathPattern=".*\\.nup" />
             </intent-filter>
         </activity-alias>
+        <!-- oe::ExecuteProgram's relay (GameActivity.executeProgram): in the launcher's process, it waits for the game's process to end, then starts the next program -->
+        <activity android:name=".ProgramSwitchActivity" android:exported="false" android:taskAffinity="" android:excludeFromRecents="true" android:noHistory="true" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" />
         <!-- The game runs in a process of its own: the host starts once per process and ends it when it stops, the launcher stays. sensorLandscape is for a phone: GameActivity.fitOrientation drops the request on a large screen (GameOrientation), where it would letterbox the window -->
         <activity
             android:name=".GameActivity"
