@@ -449,10 +449,19 @@ final class Ondevice {
             return null;
         }
 
-        /** Whether the list has this job's game with its pack */
+        /** Whether the list has this job's game with its pack; for program n > 0, the application's card of the same game files is the one card (NUP.md, Programs) */
         boolean listed(Job j) {
-            for (Game g : Game.load(a)) if (GameList.samePath(g.gameDir, j.dump().getPath()) && GameList.samePath(g.packDir, j.pack().getPath())) return true;
+            for (Game g : Game.load(a)) {
+                if (!GameList.samePath(g.gameDir, j.dump().getPath())) continue;
+                if (j.program() > 0 || GameList.samePath(g.packDir, j.pack().getPath())) return true;
+            }
             return false;
+        }
+
+        /** The application's card of a program job's game files, the card that stays in the list (null when none) */
+        Game applicationCard(Job j) {
+            for (Game g : Game.load(a)) if (GameList.samePath(g.gameDir, j.dump().getPath())) return g;
+            return null;
         }
 
         /**
@@ -463,7 +472,7 @@ final class Ondevice {
             Prefs.open(a, "ondevice").edit().putString("added", addedKey(j)).apply();
             String app = j.titleId().substring(0, 14) + "00";
             File appPack = AppStorage.pack(a, app);
-            for (Game g : Game.load(a)) if (GameList.samePath(g.gameDir, j.dump().getPath())) return;
+            if (applicationCard(j) != null) return;
             Pack p;
             try { p = Pack.read(appPack); } catch (IOException e) { return; }
             if (p.simulated) return;
@@ -772,6 +781,12 @@ final class Ondevice {
             try { p = Pack.read(job.pack()); } catch (IOException e) { a.error(e.getMessage()); return; }
             if (p.simulated) {
                 a.error("This build was made by the simulated engine, so it is only a placeholder and the game does not start. Play is on because the build and its shaders are complete.");   // PEANUTS: build text in the player's words (0.1.8)
+                return;
+            }
+            if (job.program() > 0) {   // a program's pack is not a card of its own: the application's card stays (NUP.md, Programs)
+                Game app = applicationCard(job);
+                if (app != null) { a.launch(app); return; }
+                addApplication(job);
                 return;
             }
             Game g = new Game(job.titleId(), p.name.isEmpty() ? job.name() : p.name, job.dump().getPath(), job.pack().getPath());
