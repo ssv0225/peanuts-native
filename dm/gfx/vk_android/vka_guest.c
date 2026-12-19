@@ -749,7 +749,7 @@ done:
 // Every driver object is allocated by the driver itself. Create-shaped: (dispatchable, info, allocator, out); destroy-shaped: (dispatchable, handle, allocator).
 #define NA_CREATE(X) X(vkAllocateMemory) X(vkCreateBuffer) X(vkCreateBufferView) X(vkCreateImage) X(vkCreateImageView) X(vkCreateSampler) \
     X(vkCreateFence) X(vkCreateSemaphore) X(vkCreateEvent) X(vkCreateQueryPool) X(vkCreateRenderPass) X(vkCreateFramebuffer) \
-    X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) \
+    X(vkCreatePipelineLayout) X(vkCreateDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkCreatePipelineCache) \
     X(vkCreateDescriptorUpdateTemplate) X(vkCreateSamplerYcbcrConversion) X(vkCreateRenderPass2)
 #define NA_DESTROY(X) X(vkFreeMemory) X(vkDestroyBuffer) X(vkDestroyBufferView) X(vkDestroyImage) X(vkDestroyImageView) X(vkDestroySampler) \
     X(vkDestroyFence) X(vkDestroySemaphore) X(vkDestroyEvent) X(vkDestroyQueryPool) X(vkDestroyRenderPass) X(vkDestroyFramebuffer) \
@@ -903,6 +903,9 @@ static void *wrapped(const char *name) {
 #define TR_W(f) if (!strcmp(name, #f)) return (void *)tr_##f;
     TR_W(vkCreateCommandPool) TR_W(vkDestroyCommandPool) TR_W(vkResetCommandPool) TR_W(vkAllocateCommandBuffers) TR_W(vkFreeCommandBuffers)
 #undef TR_W
+    // vkCreatePipelineCache is in NA_CREATE (callbacks suppressed) and also in GUEST_FP (big host
+    // stack + host FPCR); keep the GUEST_FP wrapper as the entry the guest gets.
+    if (!strcmp(name, "vkCreatePipelineCache")) return (void *)fp_vkCreatePipelineCache_bs;
 #define NA_W(f) if (!strcmp(name, #f)) return na_real_##f ? (void *)na_##f : NULL;
     NA_CREATE(NA_W) NA_DESTROY(NA_W) NA_DESTROY_SELF(NA_W)
 #undef NA_W
@@ -955,6 +958,22 @@ static void *guest_vkGetInstanceProcAddr(VkInstance instance, const char *name) 
 static void *guest_vkGetDeviceProcAddr(VkDevice device, const char *name) {
     lookup_device = device;
     return proc_lookup("vkGetDeviceProcAddr", name, real_device_lookup);
+}
+static void *real_global_lookup(const char *name) { return gipa ? (void *)gipa(NULL, name) : NULL; }
+
+// PEANUTS: AArch32 adapter host lookup (vk_android.h). Same loader open, wrappers and KHR alias handling as the ARM64 path above.
+void *vka_guest_host_proc(int scope, void *handle, const char *name) {
+    if (!name || !vka_guest_enabled()) return NULL;
+    pthread_once(&once, open_loader);
+    if (scope == 1) {
+        lookup_instance = (VkInstance)handle;
+        return proc_lookup("vkGetInstanceProcAddr", name, real_instance_lookup);
+    }
+    if (scope == 2) {
+        lookup_device = (VkDevice)handle;
+        return proc_lookup("vkGetDeviceProcAddr", name, real_device_lookup);
+    }
+    return proc_lookup("vkGetInstanceProcAddr(global)", name, real_global_lookup);
 }
 
 void *vka_guest_import(const char *name) {

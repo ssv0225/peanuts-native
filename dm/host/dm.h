@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "game_profile.h"   // constants of the current game profile (generated from dm/games/<id>/game.tsv, chosen by the Makefile's GAME)
+#include "arm32.h"
 
 // Explicit host work does not occupy a guest core (Metal submission, or a blocked native codec lock). A contended host mutex must count as blocked: a signal's same-core handoff
 // can otherwise wait forever for a peer that needs the signaller's native lock. Uncontended locks retain guest ordering; the counter nests inside existing host work.
@@ -35,11 +36,17 @@ static inline int dm_host_thread_join(pthread_t thread, void **result) {
 typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } Elf64_Sym;
 typedef struct { int64_t d_tag; union { uint64_t d_val, d_ptr; } d_un; } Elf64_Dyn;
 typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } Elf64_Rela;
+typedef struct { uint32_t st_name, st_value, st_size; uint8_t st_info, st_other; uint16_t st_shndx; } Elf32_Sym;
+typedef struct { int32_t d_tag; union { uint32_t d_val, d_ptr; } d_un; } Elf32_Dyn;
+typedef struct { uint32_t r_offset, r_info; } Elf32_Rel;
 #define ELF64_R_SYM(i) ((i) >> 32)
 #define ELF64_R_TYPE(i) ((i) & 0xffffffff)
-enum { DT_INIT = 12, DT_FINI = 13, DT_RELA = 7, DT_RELASZ = 8, DT_JMPREL = 23, DT_PLTRELSZ = 2, DT_SYMTAB = 6, DT_STRTAB = 5,
+#define ELF32_R_SYM(i) ((i) >> 8)
+#define ELF32_R_TYPE(i) ((i) & 0xff)
+enum { DT_HASH = 4, DT_INIT = 12, DT_FINI = 13, DT_RELA = 7, DT_RELASZ = 8, DT_REL = 17, DT_RELSZ = 18, DT_JMPREL = 23, DT_PLTRELSZ = 2, DT_SYMTAB = 6, DT_STRTAB = 5,
        DT_INIT_ARRAY = 25, DT_INIT_ARRAYSZ = 27, DT_RELRSZ = 35, DT_RELR = 36 };
 enum { R_AARCH64_ABS64 = 257, R_AARCH64_GLOB_DAT = 1025, R_AARCH64_JUMP_SLOT = 1026, R_AARCH64_RELATIVE = 1027 };
+enum { R_ARM_ABS32 = 2, R_ARM_GLOB_DAT = 21, R_ARM_JUMP_SLOT = 22, R_ARM_RELATIVE = 23 };
 #define ELF64_ST_BIND(i) ((i) >> 4)            // symbol binding: 0 = STB_LOCAL, 2 = STB_WEAK
 #define ELF64_ST_VISIBILITY(o) ((o) & 3)       // visibility: 0 = STV_DEFAULT
 enum { STB_LOCAL = 0, STB_WEAK = 2, STV_DEFAULT = 0 };
@@ -49,6 +56,7 @@ typedef struct {
     char name[16];
     uint8_t *base;             // Start address of the image (including the patch area) in the host address space
     size_t size;
+    size_t guest_size;         // Horizon module span through MOD0's page-aligned bss end, excluding rewriter pages
     uint64_t text_end, ro_off, data_off, key_page_off, key_page_size;   // From the rewriter fixups header
     uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
     unsigned ue_malloc_slot;   // the slot of its name getter, which names the slot layout
@@ -81,6 +89,15 @@ typedef struct {
     uint8_t *pristine; size_t pristine_len;   // an NRO's initialized data as rewritten; reload restores this and zeroes its bss
     unsigned loads;            // how many times the game loaded it
     int hook;                  // PEANUTS: the exlaunch-style hook module of a hook run (loader.c hook_pack): the only module svcSetProcessMemoryPermission may change
+    // 32-bit ARM (AArch32) module state (when is_arm32 != 0)
+    int is_arm32;
+    uint32_t guest_base32;     // 32-bit guest load base inside g_guest32_base
+    uint32_t tr_code_size;     // size of translated AArch64 code (.tr.bin)
+    const Elf32_Dyn *dyn32;
+    const Elf32_Sym *symtab32;
+    uint8_t *tr_map; size_t tr_map_size;
+    uint32_t *tr_off;
+    arm32_mod_desc_t arm32_desc;
 } module_t;
 
 extern module_t *g_mod;         // allocated once from the NSO list and NRO manifest; module addresses stay stable
@@ -108,6 +125,48 @@ int dm_sdk_nvn2_item(unsigned item, int *out);   // a constant NVN2's own nvnDev
 int dm_game_imports(const char *prefix);   // main or an NRO imports a symbol whose name starts with prefix (loader.c)
 void *guest_sym(const char *name);
 module_t *module_of(const void *p);
+// AArch32 translated code runs in a module's tr_map after its 16 KiB meta page, not at the guest module base. Map a host PC in that code back to the owning module and its
+// 32-bit guest .text address (Thumb PCs keep bit 0) and byte offset; NULL when host_pc is not in any module's translated code. Read without a lock: the map is fixed once loaded.
+static inline module_t *dm_arm32_tr_lookup(uint64_t host_pc, uint32_t *guest_pc, uint32_t *guest_off) {
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (!m->is_arm32 || !m->tr_map || !m->tr_off) continue;
+        uint64_t base = (uint64_t)(uintptr_t)m->tr_map + 0x4000;
+        uint64_t end = (uint64_t)(uintptr_t)m->tr_map + m->tr_map_size;
+        if (host_pc < base || host_pc >= end) continue;
+        const arm32_mod_desc_t *d = &m->arm32_desc;
+        uint32_t text = d->text_size;
+        if (!text || (text & 3u)) continue;
+        uint32_t off = (uint32_t)(host_pc - base), nwords = text / 4;
+        const uint32_t *tr_off = d->tr_off, *pairs = tr_off + nwords;
+        if (d->thumb_count) {
+            uint32_t first_thumb = pairs[1];
+            if (off >= first_thumb) {
+                uint32_t lo = 0, hi = d->thumb_count;
+                while (lo < hi) {
+                    uint32_t mid = lo + (hi - lo) / 2;
+                    if (pairs[2 * mid + 1] <= off) lo = mid + 1; else hi = mid;
+                }
+                if (!lo) return NULL;
+                uint32_t k = lo - 1, pc = pairs[2 * k];
+                if (guest_pc) *guest_pc = d->guest_base + (pc & ~1u) | 1u;
+                if (guest_off) *guest_off = pc & ~1u;
+                return m;
+            }
+        }
+        uint32_t lo = 0, hi = nwords;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (tr_off[mid] <= off) lo = mid + 1; else hi = mid;
+        }
+        if (!lo) continue;
+        uint32_t idx = lo - 1;
+        if (guest_pc) *guest_pc = d->guest_base + idx * 4;
+        if (guest_off) *guest_off = idx * 4;
+        return m;
+    }
+    return NULL;
+}
 // PEANUTS: a run with an exlaunch-style hook module (loader.c hook_pack): the module arena is shared memory, so svcMapProcessMemory can make a writable view of code; a stand-in rtld
 // stands before main; svcQueryMemory answers whole free spans (hle_svc.c). 0 in every other run, which maps and answers as before
 extern int g_hook_pack;

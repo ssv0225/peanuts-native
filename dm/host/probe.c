@@ -159,6 +159,9 @@ static int probe_hit(ucontext_t *uc) {   // Registered by probe_install with the
 }
 static uint32_t *g_slots; static int g_slots_sealed;
 static void probe_add(module_t *m, uint64_t off, long dump, probe_fn fn) {
+    // AArch32: m->base is the guest image and the CPU runs the AArch64 translation in m->tr_map;
+    // an A64 brk/trampoline written at m->base+off would corrupt guest data and never fire.
+    if (g_is_arm32) return;
     if (g_nprobe >= MAX_PROBE) die("too many probes");
     if (!g_slots) g_slots = mmap(NULL, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     uint64_t at = (uint64_t)m->base + off;
@@ -712,6 +715,10 @@ static void drs_install(void) {
 }
 #endif
 void probe_install(void) {
+    if (g_is_arm32) {
+        LOG("[RED] probes: AArch32 modules run AOT-translated AArch64 code; DM_PROBE, DM_PROBE_WATCH, DM_PROBE_POLL and the live dev tools are A64-only and disabled");
+        return;
+    }
 #if PLAT_ANDROID
     drs_install();
 #endif

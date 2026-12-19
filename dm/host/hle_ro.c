@@ -14,18 +14,32 @@ static pthread_mutex_t g_ro_mu = PTHREAD_MUTEX_INITIALIZER;   // the SDK holds g
 
 HLE_FORCE("_ZN2nn2ro10InitializeEv", "connect to the ldr:ro service; the host has none, symbol lookups search the loaded modules directly", Result, h_ro_Initialize, void) { LOG("init takeover: ro::Initialize (no-op)"); dm_thread_service_connect(); return 0; }
 
+static void ro_store_ptr(void *out, void *p) {
+    if (!out) return;
+    if (g_is_arm32) *(uint32_t *)out = arm32_addr(p); else *(uintptr_t *)out = (uintptr_t)p;
+}
 HLE_FORCE("_ZN2nn2ro12LookupSymbolEPmPKc", "look up a definition by name in the loaded modules", Result, h_ro_LookupSymbol, uintptr_t *out, const char *name) {
     void *p = name ? guest_sym(name) : NULL;
     static int n; if (n++ < 40) LOG("ro::LookupSymbol %s → %p", name ? name : "(null)", p);
     if (!p) { static int red; if (!red++) LOG("[RED] ro::LookupSymbol cannot find %s (first case)", name ? name : "(null)"); return RO_FAIL; }
-    if (out) *out = (uintptr_t)p;
+    ro_store_ptr(out, p);
     return 0;
 }
 
 // nn::ro::Module as the SDK fills it (LoadModuleInternal): +0 the module object (RoModule, inside the NRO on Horizon; the host's module_t here), +8 state (1 = loaded), +0x10 image, +0x18 buffer
 typedef struct { void *module; uint32_t state, pad; const void *image; void *buffer; } ro_module;
-static module_t *module_from(const ro_module *rm) {
-    if (!rm || rm->state != 1) return NULL;
+static module_t *module_from(const void *rmp) {
+    if (!rmp) return NULL;
+    if (g_is_arm32) {
+        // AArch32 nn::ro::Module: pointer fields are 4 bytes; +0 module handle, +4 state
+        uint32_t mod32 = 0, state = 0;
+        memcpy(&mod32, (const uint8_t *)rmp, 4); memcpy(&state, (const uint8_t *)rmp + 4, 4);
+        if (state != 1) return NULL;
+        for (int i = 0; i < g_nmod; i++) if (g_mod[i].nro && g_mod[i].loaded && g_mod[i].guest_base32 == mod32) return &g_mod[i];
+        return NULL;
+    }
+    const ro_module *rm = rmp;
+    if (rm->state != 1) return NULL;
     for (int i = 0; i < g_nmod; i++) if (rm->module == (void *)&g_mod[i] && g_mod[i].nro && g_mod[i].loaded) return &g_mod[i];
     return NULL;
 }
@@ -36,7 +50,7 @@ HLE_FORCE("_ZN2nn2ro18LookupModuleSymbolEPmPKNS0_6ModuleEPKc", "look up a defini
     // only its debug builds define. Only a module the host does not know is wrong
     if (!p && m) { static int n; if (n++ < 8) LOG("ro::LookupModuleSymbol %s: not defined in that module (failure, as on Horizon)", name ? name : "(null)"); return RO_FAIL; }
     if (!p) { static int red; if (!red++) LOG("[RED] ro::LookupModuleSymbol %s: not a loaded module", name ? name : "(null)"); return RO_FAIL; }
-    if (out) *out = (uintptr_t)p;
+    ro_store_ptr(out, p);
     return 0;
 }
 
@@ -67,11 +81,15 @@ HLE_FORCE("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "load an NRO rewritten o
     if (m->loaded) { pthread_mutex_unlock(&g_ro_mu); LOG("[RED] ro::LoadModule: %s (%s…) is loaded already", m->name, hx); return RO_FAIL; }
     if (m->nro_size != n) LOG("[RED] ro::LoadModule: %s is %u bytes, nro.tsv says %u", m->name, n, m->nro_size);
     nro_load(m);
-    ro_module *rm = mod;
-    if (rm) { rm->module = m; rm->state = 1; rm->image = image; rm->buffer = buf; }
+    if (g_is_arm32) {
+        if (mod) { uint32_t v[4] = { m->guest_base32, 1, arm32_addr(image), arm32_addr(buf) }; memcpy(mod, v, sizeof v); }
+    } else if (mod) { ro_module *rm = mod; rm->module = m; rm->state = 1; rm->image = image; rm->buffer = buf; }
     pthread_mutex_unlock(&g_ro_mu);
     LOG("ro::LoadModule %s (SHA-256 %s…, %u bytes, buffer %#zx, bind %s): init %s", m->name, hx, n, size, flag & 1 ? "now" : "lazy", m->init ? "called" : "none");
-    if (m->init) ((void (*)(void))(m->base + m->init))();   // as RoModule::CallInit: the module's _init (registers it and runs its init_array)
+    if (m->init) {
+        if (g_is_arm32) arm32_call(m->guest_base32 + (uint32_t)m->init, 0, 0, 0, 0);
+        else ((void (*)(void))(m->base + m->init))();   // as RoModule::CallInit: the module's _init (registers it and runs its init_array)
+    }
     return 0;
 }
 
@@ -85,10 +103,14 @@ HLE_FORCE("_ZN2nn2ro8FinalizeEv", "Initialize opened no ldr:ro session", void, h
 HLE_FORCE("_ZN2nn2ro12UnloadModuleEPNS0_6ModuleE", "unload an NRO: its fini, then out of the symbol lookups", void, h_ro_UnloadModule, void *mod) {
     module_t *m = module_from(mod);
     if (!m || !m->loaded) { LOG("[RED] ro::UnloadModule: not a loaded module (%p)", mod); return; }
-    if (m->fini) ((void (*)(void))(m->base + m->fini))();   // as RoModule::CallFini
+    if (m->fini) {
+        if (g_is_arm32) arm32_call(m->guest_base32 + (uint32_t)m->fini, 0, 0, 0, 0);
+        else ((void (*)(void))(m->base + m->fini))();   // as RoModule::CallFini
+    }
     pthread_mutex_lock(&g_ro_mu);
     nro_unload(m);
-    ((ro_module *)mod)->state = 0; ((ro_module *)mod)->module = NULL;
+    if (g_is_arm32) { uint32_t z[2] = {0, 0}; memcpy(mod, z, sizeof z); }
+    else { ((ro_module *)mod)->state = 0; ((ro_module *)mod)->module = NULL; }
     pthread_mutex_unlock(&g_ro_mu);
 }
 
