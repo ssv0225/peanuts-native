@@ -6,6 +6,9 @@
 
 // The operation mode is runtime state (the front end can change it: iOS overheat downgrade switches to handheld): the single source is here, taken once from DM_OPMODE at startup, the environment variable is not read again afterwards
 #include <stdatomic.h>
+#include <stdio.h>    // PEANUTS: file I/O (DM_LAUNCH_PARAM)
+#include <string.h>
+#include <unistd.h>   // PEANUTS: sleep/pause (ExecuteProgram and dm_program_return wait for the front end to end the process)
 static _Atomic int g_opmode = -1;
 int dm_opmode(void) {
     int m = g_opmode;
@@ -109,17 +112,108 @@ HLE_FORCE("_ZN2nn2oe15EnableRecordingEv", "video recording switch; the host has 
 // Applet resource user ID (ARUID, the number am assigns to this process): the host has no am, and the SDK's own getter returns 0. SDK 20's OpenAudioRenderer (the CPU rendering + manual execution path, sdk+0x221730)
 //   aborts when it gets 0 (The Legend of Zelda: Breath of the Wild 1.9.0); SDK 16 did not check. Report a fixed non-zero ID, used only as an identifier
 HLE_FORCE("_ZN2nn6applet23GetAppletResourceUserIdEv", "applet resource user ID; the host returns a fixed non-zero value", uint64_t, h_applet_Aruid, void) { return 0x80; }
-// Launch parameter (present only when another program launched this one with one; returns bool): the host never passes one
-HLE_FORCE("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: none", unsigned, h_oe_PopLaunchParam, size_t *out, void *buf, size_t n) { (void)buf; (void)n; if (out) *out = 0; return 0; }
+// Launch parameter (returns bool): present only when another program of the application started this one with oe::ExecuteProgram. The launcher hands it over as
+// a file, DM_LAUNCH_PARAM=<file> (its exact bytes, 1 to 4096, NUL bytes kept); unset, empty or "none" is no parameter. Popped once, as on the console.
+// Assassin's Creed: The Ezio Collection: the collection menu (program 0) starts each game with "/launcher:off /gamesoundlanguage:en ...", and a game with none shows the menu
+HLE_FORCE_BIG("_ZN2nn2oe21TryPopLaunchParameterEPmPvm", "launch parameter: the bytes oe::ExecuteProgram handed over (DM_LAUNCH_PARAM), once", unsigned, h_oe_PopLaunchParam, size_t *out, uint8_t *buf, size_t n) {   // on the big host stack: file I/O and a log line
+    static _Atomic int popped; if (out) *out = 0;
+    const char *f = getenv("DM_LAUNCH_PARAM");
+    if (!f || !*f || !strcmp(f, "none") || !buf || !n) return 0;
+    if (atomic_exchange(&popped, 1)) return 0;   // the first try takes it, also one that fails: a game that asks each frame gets one [RED] line
+    FILE *fp = fopen(f, "rb");
+    if (!fp) { LOG("[RED] oe::TryPopLaunchParameter: cannot open DM_LAUNCH_PARAM %s: no parameter", f); return 0; }
+    uint8_t tmp[4096];
+    size_t cap = n < sizeof tmp ? n : sizeof tmp, got = fread(tmp, 1, cap, fp);
+    int io_err = ferror(fp), more = !io_err && got == cap && fgetc(fp) != EOF;
+    fclose(fp);
+    if (!got || io_err || more) { LOG("[RED] oe::TryPopLaunchParameter: DM_LAUNCH_PARAM %s is empty, unreadable or longer than %zu bytes: no parameter", f, cap); return 0; }
+    memcpy(buf, tmp, got); if (out) *out = got;
+    LOG("oe::TryPopLaunchParameter: %zu bytes from %s", got, f);
+    return 1;
+}
 // Tears of the Kingdom (SDK 20.5.22): the index of the program that launched this one in a multi-program application. The SDK asks the applet proxy, which the host never opens
 // (null read in applet::GetPreviousProgramIndex right after the window setup); -1 = launched from the home menu
-HLE_FORCE("_ZN2nn2oe23GetPreviousProgramIndexEv", "previous program index: launched from HOME, -1", int, h_oe_PrevProgram, void) { return -1; }
-// Launch another program of a multi-program application (Octopath Traveler 0 and Super Mario 3D All-Stars import it); on hardware the call does not return: the system ends this
-// program and starts the other. The host runs one program and has no handoff, so it ends this one the same way a SIGTERM does (dm_host_shutdown): the launcher gets its process
-// back instead of a game whose next instruction is the udf#0 that follows the call (3D All-Stars died with SIGILL there). The launch handoff replaces this with a real start
-HLE_FORCE_BIG("_ZN2nn2oe14ExecuteProgramEiPKvm", "launch another program of a multi-program application: the host runs one program, so it ends this one (no handoff)", void, h_oe_ExecProgram, int index, const void *param, size_t n) {   // PEANUTS: on the big host stack, as it logs (Resident Evil 4 crashed going to Home: the log line ran a game thread off its stack)
-    (void)param; LOG("[RED] oe::ExecuteProgram(%d, %zu bytes of parameters): the host runs one program and has no handoff; ending this program", index, n);
-    dm_host_shutdown("oe::ExecuteProgram");   // does not return
+// PEANUTS: DM_PREV_PROGRAM, the index of the program whose oe::ExecuteProgram (or ExitProcess, hle_svc.c) started this one (the launcher sets it: GameActivity)
+HLE_FORCE("_ZN2nn2oe23GetPreviousProgramIndexEv", "previous program index: DM_PREV_PROGRAM (the program that started this one), else launched from HOME, -1", int, h_oe_PrevProgram, void) {
+    const char *e = getenv("DM_PREV_PROGRAM"); return e && *e ? atoi(e) : -1; }
+// oe::ExecuteProgram: the host starts once per process and runs one program, so another program (or the same one again) needs a new process. A launcher that can
+// start one registers a callback (nxlaunch.c on Android). It is asked on a plain host thread after audio and graphics are stopped; accepted, the process exits as
+// dm_host_shutdown does and the next program reads the parameter with TryPopLaunchParameter; refused, the game carries on. No callback (Mac, iOS): logged only
+typedef int (*oe_exec_fn)(void *ctx, int index, const void *param, size_t size);   // nonzero: the launcher took the switch
+static _Atomic(oe_exec_fn) g_exec_cb;
+static _Atomic(void *) g_exec_ctx;
+__attribute__((visibility("default"))) void nxhost_exec_program_callback(oe_exec_fn fn, void *ctx) { atomic_store(&g_exec_ctx, ctx); atomic_store(&g_exec_cb, fn); }
+__attribute__((weak)) void diag_flush_repeats(int force);   // weak: the unit test builds this file alone
+__attribute__((weak)) void hlecount_flush(void);
+__attribute__((weak)) void dm_rec_finish(void);
+__attribute__((weak)) void dm_cheats_exit(void);
+__attribute__((weak)) void plat_after_ns(uint64_t ns, void (*fn)(void *), void *arg);
+static void oe_exec_late(void *unused) { (void)unused; LOG("[RED] oe::ExecuteProgram: the exit did not finish in 1.5 s, exiting at once"); _exit(0); }
+// The call in progress: 0 none, 1 the launcher is asked, 2 it took the switch (the process is ending). A second caller waits for the answer
+static pthread_mutex_t g_exec_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_exec_cv = PTHREAD_COND_INITIALIZER;
+static int g_exec_state;
+static void oe_exec_answer(int taken) { pthread_mutex_lock(&g_exec_mu); g_exec_state = taken ? 2 : 0; pthread_cond_broadcast(&g_exec_cv); pthread_mutex_unlock(&g_exec_mu); }
+// state: 0 asking, 1 accepted, 2 refused
+typedef struct { oe_exec_fn cb; void *ctx; int index; size_t n; pthread_mutex_t mu; pthread_cond_t cv; int state; uint8_t buf[4096]; } oe_exec_req_t;
+static void *oe_exec_thread(void *arg) {
+    oe_exec_req_t *r = arg;
+    if (diag_flush_repeats) diag_flush_repeats(1);
+    if (hlecount_flush) hlecount_flush();
+    dm_audio_suspend(1);
+    dm_gfx_suspend(1);
+    int ok = r->cb(r->ctx, r->index, r->n ? r->buf : NULL, r->n);
+    if (!ok) { LOG("[RED] oe::ExecuteProgram(%d): the launcher refused the switch; the game carries on", r->index); dm_gfx_suspend(0); dm_audio_suspend(0); }
+    else if (plat_after_ns) plat_after_ns(1500000000ull, oe_exec_late, NULL);
+    pthread_mutex_lock(&r->mu); r->state = ok ? 1 : 2; pthread_cond_signal(&r->cv); pthread_mutex_unlock(&r->mu);
+    if (!ok) return NULL;   // the calling game thread frees r
+    if (dm_rec_finish) dm_rec_finish();
+    if (dm_cheats_exit) dm_cheats_exit();   // a clean exit: no safe mode for the cheats at the next start
+    _exit(0);
+}
+// On the console it never returns. A save commit is atomic (hle_fs.c: a clone, then a rename), so the exit cannot leave half a save
+HLE_FORCE_BIG("_ZN2nn2oe14ExecuteProgramEiPKvm", "launch another program of the application: a new process through the launcher, else logged", void, h_oe_ExecProgram, int index, const void *param, size_t n) {   // on the big host stack, as it logs (Resident Evil 4 crashed going to Home: the log line ran a game thread off its stack)
+    oe_exec_fn cb = atomic_load(&g_exec_cb);
+    if (!cb) { (void)param; LOG("[RED] oe::ExecuteProgram(%d, %zu bytes of parameters): the host runs only this program; the game carries on", index, n); return; }
+    if (index < 0 || index > 15) { LOG("[RED] oe::ExecuteProgram(%d, %zu bytes): not a program index; the game carries on", index, n); return; }
+    if (param && n > 4096) { LOG("[RED] oe::ExecuteProgram(%d, %zu bytes): the launch parameter is longer than 4096 bytes; the game carries on", index, n); return; }
+    pthread_mutex_lock(&g_exec_mu);
+    if (g_exec_state) {   // a second caller while the launcher is asked: it waits for the answer; taken, the process is about to end; refused, the game carries on
+        while (g_exec_state == 1) pthread_cond_wait(&g_exec_cv, &g_exec_mu);
+        int taken = g_exec_state == 2;
+        pthread_mutex_unlock(&g_exec_mu);
+        if (taken) for (;;) pause();
+        LOG("[RED] oe::ExecuteProgram(%d, %zu bytes): came while another call was asked, which the launcher refused; the game carries on", index, n);
+        return;
+    }
+    g_exec_state = 1;
+    pthread_mutex_unlock(&g_exec_mu);
+    size_t copy_n = param ? n : 0;
+    LOG("oe::ExecuteProgram(%d, %zu bytes): handing off to the launcher", index, copy_n);
+    oe_exec_req_t *r = calloc(1, sizeof *r);
+    if (!r) { LOG("[RED] oe::ExecuteProgram(%d): out of memory; the game carries on", index); oe_exec_answer(0); return; }
+    r->cb = cb; r->ctx = atomic_load(&g_exec_ctx); r->index = index; r->n = copy_n;
+    pthread_mutex_init(&r->mu, NULL); pthread_cond_init(&r->cv, NULL);
+    if (copy_n) memcpy(r->buf, param, copy_n);
+    pthread_t th;
+    if (pthread_create(&th, NULL, oe_exec_thread, r) == 0) pthread_detach(th);
+    else oe_exec_thread(r);   // on this thread: it returns only when refused
+    pthread_mutex_lock(&r->mu);
+    while (!r->state) pthread_cond_wait(&r->cv, &r->mu);
+    int state = r->state;
+    pthread_mutex_unlock(&r->mu);
+    oe_exec_answer(state == 1);
+    if (state == 1) for (;;) pause();   // accepted: the exit is on its way
+    pthread_cond_destroy(&r->cv); pthread_mutex_destroy(&r->mu); free(r);
+}
+// PEANUTS: hle_svc.c ExitProcess of program N > 0 (SONIC X SHADOW GENERATIONS: Sonic Generations' "Return to Game Select"): program 0 started again through the
+// launcher, as oe::ExecuteProgram(0) with no parameter. It does not return when the launcher takes it; 0 when there is no launcher or it refused
+int dm_program_return(int index);
+int dm_program_return(int index) {
+    if (!atomic_load(&g_exec_cb)) return 0;
+    LOG("ExitProcess of program %s: program %d starts again through the launcher", getenv("DM_PROGRAM_ID") ? getenv("DM_PROGRAM_ID") : "(profile)", index);
+    h_oe_ExecProgram(index, NULL, 0);
+    return 0;
 }
 HLE_FORCE("_ZN2nn2oe16DisableRecordingEv", "video recording switch; the host has no system recording", void, h_oe_DisableRec, void) {}
 // Silence the game's sound in system video captures (through am; FINAL FANTASY RESONANCE imports both): the host records nothing
