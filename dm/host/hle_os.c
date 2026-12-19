@@ -159,6 +159,7 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
     static char *(*orig)(const char *);
     size_t n = name ? strlen(name) : 0;
     for (const char *const *p = game_env(); n && *p; p++) if (!strncmp(*p, name, n) && (*p)[n] == '=') return (char *)*p + n + 1;
+    if (g_is_arm32) return NULL;
     if (!orig && !(orig = guest_sym("getenv"))) return NULL;
     return orig(name);
 }
@@ -190,6 +191,8 @@ static void sa_init(void) {
 }
 HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "blocks of 64 KB and more 64 KB aligned for every game (a memory pool's GPU address on hardware, sa_align.h; DM_ALLOC_BIG_ALIGN=0 off), smaller ones passed straight to the SDK", void *, h_mem_SAAllocate, void *self, size_t size) {
     pthread_once(&g_sa_once, sa_init);
+    if (g_is_arm32) return (void *)(uintptr_t)arm32_call6(arm32_addr(g_sa_big_align && size >= 0x10000 ? g_sa_alloc_al : g_sa_alloc),
+        arm32_addr(self), (uint32_t)size, g_sa_big_align && size >= 0x10000 ? 0x10000 : 0, 0, 0, 0);
     size_t al = sa_align_for(size, g_sa_big_align);
     if (!al) return g_sa_alloc(self, size);
     void *p = g_sa_alloc_al(self, size, al); int res = 1;

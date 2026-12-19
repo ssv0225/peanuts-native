@@ -95,16 +95,21 @@ static ren_t *ren_new(int slot, unsigned obj, int kind) {
 }
 
 // ---------- decoding ----------
+static void *sv_ptr(uint64_t a) {
+    if (!a) return NULL;
+    if (g_is_arm32 && a < 0x100000000ULL) return g_guest32_base + (uint32_t)a;
+    return (void *)(uintptr_t)a;
+}
 static float pcm16_at(const rwb *w, unsigned nch, unsigned c, int64_t i) {
     uint64_t o = (uint64_t)i * nch + c;
     if (i < 0 || (o + 1) * 2 > w->size) return 0;
-    int16_t v; memcpy(&v, (const uint8_t *)(uintptr_t)w->addr + o * 2, 2);
+    int16_t v; memcpy(&v, (const uint8_t *)sv_ptr(w->addr) + o * 2, 2);
     return (float)v * (1.0f / 32768.0f);
 }
 static int adpcm_step(vstate *s, const rwb *w) {   // decodes sample s->dnext of the buffer (8-byte frames of 14 samples); 0 past the data
     int64_t f = s->dnext / 14; int k = (int)(s->dnext % 14);
     if (s->dnext < 0 || (uint64_t)(f + 1) * 8 > w->size) return 0;
-    const uint8_t *fr = (const uint8_t *)(uintptr_t)w->addr + f * 8;
+    const uint8_t *fr = (const uint8_t *)sv_ptr(w->addr) + f * 8;
     int pred = (fr[0] >> 4) & 7, sc = fr[0] & 15, nib = fr[1 + k / 2]; nib = (k & 1) ? nib & 15 : nib >> 4; nib = (nib ^ 8) - 8;
     int x = nib * (1 << sc) * 2048 + 1024 + s->coef[2 * pred] * s->h1 + s->coef[2 * pred + 1] * s->h2; x >>= 11;
     int16_t o = (int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x);
@@ -122,7 +127,7 @@ static void wb_begin(vstate *s, const rwb *w, int restart) {   // a buffer start
     if (s->fmt != 6) return;
     s->dnext = (int64_t)(w->start / 14) * 14; s->d0 = s->d1 = 0;
     if (w->ctxsz >= 6 && w->ctx && (restart || w->start > 0)) {   // the context is the history at a loop or mid-stream start; a stream's first buffer starts from the carried history
-        int16_t c[3]; memcpy(c, (const void *)(uintptr_t)w->ctx, 6); s->h1 = c[1]; s->h2 = c[2];
+        int16_t c[3]; memcpy(c, (const void *)sv_ptr(w->ctx), 6); s->h1 = c[1]; s->h2 = c[2];
     }
 }
 // PEANUTS(upstream-candidate): the voice biquads (LEGO CITY UNDERCOVER's low-pass), Q14 with a1/a2 stored negated
@@ -333,7 +338,7 @@ static void voice_update(ren_t *r, int i, const uint8_t *vin, uint8_t *out) {
     }
     if (s->fmt == 6) {
         uint64_t ca, cs; memcpy(&ca, vin + 0x48, 8); memcpy(&cs, vin + 0x50, 8);
-        if (ca && cs >= 0x20) memcpy(s->coef, (const void *)(uintptr_t)ca, 0x20);
+        if (ca && cs >= 0x20) memcpy(s->coef, (const void *)sv_ptr(ca), 0x20);
     }
     if (s->fmt != 2 && s->fmt != 6 && !s->warned++) LOG("[RED] audren: voice %d has sample format %u, which is not mixed (2 PCM16 and 6 ADPCM are)", i, s->fmt);
     for (int k = 0; k < WB; k++) {
@@ -357,7 +362,7 @@ static Result request_update(ren_t *r, sf_req *q) {
     sf_buf in = q->na ? q->a[0] : q->x[0], out = q->nb ? q->b[0] : q->c[0];
     if (!in.addr || in.size < 0x40 || !out.addr || out.size < 0x40) { LOG("[RED] audren: RequestUpdate without its buffers (in %#llx+%#llx, out %#llx+%#llx; A %d B %d X %d C %d)",
         (unsigned long long)in.addr, (unsigned long long)in.size, (unsigned long long)out.addr, (unsigned long long)out.size, q->na, q->nb, q->nx, q->nc); return RES_FAIL; }
-    const uint8_t *ib = (const uint8_t *)(uintptr_t)in.addr; uint8_t *ob = (uint8_t *)(uintptr_t)out.addr;
+    const uint8_t *ib = (const uint8_t *)sv_ptr(in.addr); uint8_t *ob = (uint8_t *)sv_ptr(out.addr);
     uint32_t h[16]; memcpy(h, ib, sizeof h);
     uint32_t beh = h[1], pools = h[2], voices = h[3], vres = h[4], effects = h[5], mixes = h[6], sinks = h[7], perf = h[8], split = h[9];
     size_t o_pool = 0x40 + beh, o_vres = o_pool + pools, o_voice = o_vres + vres, o_mix = o_voice + voices + effects + split, o_sink = o_mix + mixes,

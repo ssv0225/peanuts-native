@@ -59,6 +59,21 @@ static void *regions_thread(void *arg);
 static int g_ml; static uint64_t g_ml_pool;   // (0 before mem_init_once: every SVC runs it first)
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    if (g_is_arm32) {
+        const arm32_layout_t *l = arm32_layout_get();
+        g_as = g_guest32_base;
+        g_reserve = 0x100000000ULL;
+        g_stack = g_as + l->stack_start; g_stack_cap = l->stack_size;
+        g_alias = g_as + l->alias_start; g_alias_cap = l->alias_size;
+        g_heap  = g_as + l->heap_start;  g_heap_cap  = l->heap_size;
+        if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+        if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+        LOG("guest32 AS %p +4GiB  modules +%#x..+%#x TLS +%#x (+%#x) aux +%#x (+%#x) heap +%#x (+%#x) alias +%#x (+%#x) stack +%#x (+%#x)",
+            g_as, l->mod_start, l->mod_end, l->tls_start, l->tls_size, l->aux_start, l->aux_size,
+            l->heap_start, l->heap_size, l->alias_start, l->alias_size, l->stack_start, l->stack_size);
+        dm_gfx_guest_region(g_heap, g_heap_cap, "heap"); dm_gfx_guest_region(g_alias, g_alias_cap, "alias");
+        return;
+    }
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
@@ -385,6 +400,32 @@ static void module_data_query(const module_t *m, uint64_t off, uint64_t *lo, uin
     if (m->back_len) module_readonly_run(off, m->back_off, m->back_off + m->back_len, lo, hi, perm);
     module_readonly_run(off, m->key_page_off, m->key_page_off + m->key_page_size, lo, hi, perm);
 }
+// Loaded module (A64 and A32): report the regions in Horizon's layout -- code [0, ro)
+// Code+RX, read-only [ro, data) Code+R, data and bss [data, patch area) CodeData+RW.
+// The SDK's C++ exception unwinding (nn::ro::detail::GetExceptionInfo) walks back from
+// the PC over "Code+RX" regions to find the module start, forward over Code then
+// CodeData to find its end, then reads MOD0 at the module start for .eh_frame_hdr.
+// The rewriter's patch area is reported as CodeData+RX: modules sit back to back in
+// the host, and an executable patch area reported as Code+RX would merge the previous
+// module into the backward walk. Modules with the patch area before the base
+// (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss
+// run to the end of the image, or to a back patch area (patch_nso.py TWO), which is
+// reported as CodeData+RX like a patch area after the image.
+static void query_module_memory(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
+    module_t *mm = module_of((void *)(uintptr_t)addr);
+    uint64_t off = addr - (uint64_t)(uintptr_t)mm->base, mb = (uint64_t)(uintptr_t)mm->base;
+    uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->back_len ? mm->back_off : mm->size;
+    if (addr < mb)     { *base = mb + mm->patch_off; *size = mm->patch_len;        *state = 4/*CodeData*/; *perm = 5; }
+    else if (off < ro) { *base = mb;                  *size = ro;                   *state = 3/*Code*/;     *perm = 5; }
+    else if (off < da) { *base = mb + ro;             *size = da - ro;              *state = 3/*Code*/;     *perm = 1; }
+    else if (off < pa) { *base = mb + da;             *size = pa - da;              *state = 4/*CodeData*/; *perm = 3; }
+    else               { *base = mb + pa;             *size = mm->size - pa;        *state = 4/*CodeData*/; *perm = 5; }
+    if (*state == 4 && *perm == 3) {
+        uint64_t lo = *base - mb, hi = lo + *size;
+        module_data_query(mm, off, &lo, &hi, perm);
+        *base = mb + lo; *size = hi - lo;
+    }
+}
 static int map_source_backed(uint64_t src, uint64_t size) {
     if (memory_contains((uintptr_t)g_heap, g_heap_cur, src, size)) return 1;
     int dm_ue_heap_owns(uint64_t a, uint64_t n);   // Unreal's heap on a host malloc zone outside the guest block (hle_uemalloc.c): Unreal allocates its threads' stacks there
@@ -619,6 +660,56 @@ static void host_free_span(uint64_t addr, uint64_t *base, uint64_t *size, uint64
     }
     *base = lo; *size = hi - lo;
 }
+// AArch32 free span inside the 4 GiB guest window: a gap between the layout's
+// regions (TLS, AUX, stack, alias, heap), loaded modules, mapped pages and
+// MapMemory destinations. The uncommitted parts of the stack, alias and heap
+// regions are free runs within their own layout range, so a query never crosses a
+// layout region boundary into an unrelated address range. Caller holds g_map_lock.
+static void arm32_free_span(uint64_t addr, uint64_t *base, uint64_t *size) {
+    const arm32_layout_t *l = arm32_layout_get();
+    uint64_t gas = (uint64_t)(uintptr_t)g_as, lo = gas, hi = gas + 0x100000000ULL;
+    uint64_t tls = gas + l->tls_start, aux = gas + l->aux_start;
+    uint64_t stk = gas + l->stack_start, stke = stk + l->stack_size;
+    uint64_t al = gas + l->alias_start, ale = al + l->alias_size;
+    uint64_t hp = gas + l->heap_start, hpe = hp + l->heap_size;
+    span_edge(addr, &lo, &hi, tls, l->tls_size);
+    span_edge(addr, &lo, &hi, aux, l->aux_size);
+    span_edge(addr, &lo, &hi, gas + ARM32_HLE_BASE, ARM32_HLE_RESERVE_END - ARM32_HLE_BASE);
+    for (int i = 0; i < g_nmod; i++) {
+        const module_t *m = &g_mod[i];
+        if (m->nro && !m->loaded) continue;
+        span_edge(addr, &lo, &hi, (uintptr_t)m->base, m->size);
+        if (m->patch_off < 0) span_edge(addr, &lo, &hi, (uintptr_t)m->base + m->patch_off, m->patch_len);
+    }
+    for (int i = 0; i < g_nmap; i++) span_edge(addr, &lo, &hi, g_map[i].base, g_map[i].size);
+    for (int i = 0; i < g_npmap; i++) span_edge(addr, &lo, &hi, g_pmap[i].dst, g_pmap[i].size);
+    // Stack: the main thread's committed first pages are a region; the rest of the stack region is a free run inside it.
+    uint64_t stk_commit = stk + ARM32_MAIN_STACK_COMMIT;
+    if (addr >= stk && addr < stke) {
+        if (stk_commit > lo) lo = stk_commit;
+        if (stke < hi) hi = stke;
+    } else if (addr < stk) { if (stk < hi) hi = stk; }
+    else { if (stke > lo) lo = stke; }
+    // Alias: mapped pages are the only occupied part; an unmapped run is free.
+    if (al < ale) {
+        if (addr >= al && addr < ale) {
+            uint64_t rb = 0, rn = 0; int mapped = 0;
+            alias_query(addr, &rb, &rn, &mapped);
+            if (rb > lo) lo = rb;
+            uint64_t re = rb + rn; if (re > ale) re = ale;
+            if (re < hi) hi = re;
+        } else if (addr < al) { if (al < hi) hi = al; }
+        else { if (ale > lo) lo = ale; }
+    }
+    // Heap: opened pages are a region; the unopened part is a free run inside the heap range.
+    if (addr >= hp && addr < hpe) {
+        uint64_t open = hp + g_heap_cur;
+        if (open > lo) lo = open;
+        if (hpe < hi) hi = hpe;
+    } else if (addr < hp) { if (hp < hi) hi = hp; }
+    else { if (hpe > lo) lo = hpe; }
+    *base = lo; *size = hi - lo;
+}
 
 // svcMapProcessMemory / svcUnmapProcessMemory on this process, in a run with a hook module (dm.h g_hook_pack). exlaunch's RwPages maps a writable view of module code at a
 // free address it picks in ASLR space (libnx virtmem: outside the heap and alias regions, so here before the alias region or in the stack region), writes hooks and
@@ -799,6 +890,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     }
     case 0x06: {  // QueryMemory(MemoryInfo* out, PageInfo* pout, addr) → x1 = pageinfo
         uint64_t mi = regs[0], addr = regs[2];
+        if (g_is_arm32 && !addr && g_as) addr = (uint64_t)(uintptr_t)g_as;   // the 32-bit adapter maps guest address 0 to NULL; address 0 is the start of the guest window
         // MemoryInfo: base(0) size(8) state(0x10) attr(0x14) perm(0x18) ...
         uint8_t *a = (uint8_t *)addr;
         uint64_t base, size, state, perm;
@@ -812,6 +904,18 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         else if ((k = map_find(addr, 1))) { base=g_map[k-1].base; size=g_map[k-1].size; state=g_map[k-1].state; perm=3; }
         else if ((k = pmap_find(addr, 1))) { base=g_pmap[k-1].dst; size=g_pmap[k-1].size; state=0x0F/*SharedCode*/; perm=3; }   // PEANUTS: a view of code
         else if (in_alias && mapped) { base=rb; size=rn; state=5; perm=3; }
+        else if (g_is_arm32 && module_of(a)) { query_module_memory(addr, &base, &size, &state, &perm); }
+        else if (g_is_arm32 && a >= g_as && a < g_as + g_reserve) {
+            const arm32_layout_t *l = arm32_layout_get();
+            uint64_t gas = (uint64_t)(uintptr_t)g_as;
+            uint64_t tls = gas + l->tls_start, aux = gas + l->aux_start, stk = gas + l->stack_start, hle = gas + ARM32_HLE_BASE;
+            if (addr >= tls && addr < tls + l->tls_size) { base = tls; size = l->tls_size; state = 0x0C/*ThreadLocal*/; perm = 3; }
+            else if (addr >= aux && addr < aux + l->aux_size) { base = aux; size = l->aux_size; state = 5/*Heap*/; perm = 3; }
+            // Only the main thread's committed part of the stack region is mapped as a stack; the rest is free.
+            else if (addr >= stk && addr < stk + ARM32_MAIN_STACK_COMMIT) { base = stk; size = ARM32_MAIN_STACK_COMMIT; state = 0xB/*Stack*/; perm = 3; }
+            else if (addr >= hle && addr < gas + ARM32_HLE_RESERVE_END) { base = hle; size = ARM32_HLE_RESERVE_END - ARM32_HLE_BASE; state = 1/*Reserved*/; perm = 0; }
+            else { arm32_free_span(addr, &base, &size); state = 0; perm = 0; }
+        }
         else if (a >= g_as && a < g_as + g_reserve) {   // free: up to the adjacent mapping/heap boundary
             uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve;
             if (a >= g_heap) lo = (uint64_t)g_heap + g_heap_cur;
@@ -834,26 +938,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         else if (g_rtld && a >= g_rtld && a < g_rtld + 3 * RTLD_PAGE) {   // PEANUTS: the stand-in rtld (loader.c rtld_standin): Code+RX, Code+R, CodeData+RW, as a module
             k = (int)((a - g_rtld) / RTLD_PAGE); base = (uint64_t)(uintptr_t)g_rtld + (uint64_t)k * RTLD_PAGE; size = RTLD_PAGE;
             state = k < 2 ? 3 : 4; perm = k == 0 ? 5 : k == 1 ? 1 : 3; }
-        else if (module_of(a)) {
-            // Loaded module: report the regions in Horizon's layout -- code [0, ro) Code+RX, read-only [ro, data) Code+R, data and bss [data, patch area) CodeData+RW.
-            // The SDK's C++ exception unwinding (nn::ro::detail::GetExceptionInfo) walks back from the PC over "Code+RX" regions to find the module start, forward over Code then CodeData to find its end, then reads MOD0 at the module start for .eh_frame_hdr.
-            // Previously "the 4 KiB page around it, Code+RX" was reported: the backward walk ran on into other memory, found no MOD0 and aborted (Engage's IL2CPP throws a C++ exception for every managed exception).
-            // The rewriter's patch area is reported as CodeData+RX: modules sit back to back in the host, and an executable patch area reported as Code+RX would merge the previous module into the backward walk
-            // Modules with the patch area before the base (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss run to the end of the image, or to a back patch area
-            // (patch_nso.py TWO), which is reported as CodeData+RX like a patch area after the image
-            module_t *mm = module_of(a); uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
-            uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->back_len ? mm->back_off : mm->size;
-            if (a < mm->base)  { base = mb + mm->patch_off; size = mm->patch_len; state = 4/*CodeData*/; perm = 5; }
-            else if (off < ro) { base = mb;      size = ro;            state = 3/*Code*/;     perm = 5; }
-            else if (off < da) { base = mb + ro; size = da - ro;       state = 3/*Code*/;     perm = 1; }
-            else if (off < pa) { base = mb + da; size = pa - da;       state = 4/*CodeData*/; perm = 3; }
-            else               { base = mb + pa; size = mm->size - pa; state = 4/*CodeData*/; perm = 5; }
-            if (state == 4 && perm == 3) {
-                uint64_t lo = base - mb, hi = lo + size;
-                module_data_query(mm, off, &lo, &hi, &perm);
-                base = mb + lo; size = hi - lo;
-            }
-        }
+        else if (module_of(a)) { query_module_memory(addr, &base, &size, &state, &perm); }
         else {
             // The address lies in "the current host thread's stack": report the whole stack (state 0xB = stack). When the SDK initializes the main thread record it queries here with the sp at that moment and takes the reported range as the main thread stack;
             // later nn::os::GetCurrentStackInfo asserts that sp is still inside that range and aborts if not. Previously every address outside the guest address space was reported as "the 4 KiB page containing it",
@@ -999,7 +1084,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: {
+            if (g_is_arm32) { static uint32_t exc32; if (!exc32) exc32 = arm32_alloc_aux(0x1000, 0x1000); v = (uint64_t)(uintptr_t)arm32_ptr(exc32); }
+            else { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; }
+            break;
+        }
+        // Initial process ID range: the host runs one process, so there is no range to report.
+        case I_InitProcIdRange: v = 0; break;
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;
