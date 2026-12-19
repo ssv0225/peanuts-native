@@ -149,11 +149,18 @@ int nx_node_read_whole(const NxNode *f, uint8_t **out, size_t max);   // a small
 long nx_lz4_decompress(const uint8_t *src, size_t slen, uint8_t *dst, size_t dlen);
 
 // ---- titles (CNMT)
+// An HtmlDocument record of a base or update package (content type 4 in the CNMT; its NCA's own content type is Manual). The document number is
+// 1..nhtml in CNMT order (id offset order): html1, html2, ... in the package's html/ tree. The CNMT's id offset names the program in a
+// multi-program title (Super Mario 3D All-Stars' program 2 document has id offset 2); a package can hold more than one document of its program.
+typedef struct NxHtmlDoc {
+    char id[33]; uint8_t sha[32]; uint64_t size; uint8_t id_off; uint16_t doc;
+} NxHtmlDoc;
 typedef struct NxTitle {
     uint64_t title_id, app_id; int kind /* 0 base 1 update 2 dlc */; uint32_t version;
     char program[33], control[33], data[33];   // NCA ids (hex, "" none)
     uint8_t program_sha[32], control_sha[32], data_sha[32];   // their SHA-256 as the CNMT records it (the whole NCA's)
     uint64_t program_size, control_size, data_size;           // and their sizes
+    NxHtmlDoc *html; int nhtml;                                 // HtmlDocument records of this program/package (malloc'd; free with nx_titles_free)
     uint32_t programs;                                          // a base's or an update's program indices (bit n: a Program record of index n), whichever is read
     const NxContainer *c; const NxEntry *meta;
     char name[256], publisher[256];
@@ -161,6 +168,7 @@ typedef struct NxTitle {
 extern int nx_program, nx_program_max;   // the program index a base's and an update's records are read for (nximport_set_program; 0: the game itself); PEANUTS: nx_program_max,
                                          // the highest program index (1-15) a base or update CNMT read since names (nximport_write_nup_take writes programs 1 to it)
 int nx_container_titles(NxContainer *c, NxTitle **out, int *count);   // every CNMT in the container (malloc'd array)
+void nx_titles_free(NxTitle *ts, int n);                              // frees each title's html records and the array (NULL is fine)
 int nx_title_control(const NxTitle *t, NxNca *control);               // opens the control NCA (-1 none)
 
 // ---- NCZ (nx_ncz.c, the importer only): an NCA compressed by nsz and its kin, the content of an NSZ or XCZ. The first 0x4000 bytes are the NCA's

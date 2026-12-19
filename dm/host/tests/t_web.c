@@ -76,6 +76,24 @@ static void test_find(void) {
     use_root();
 }
 
+// The Android pack layout: DM_HTML is <pack>/html (the selected package's HtmlDocument tree), DM_ROMFS is a tree with no adjacent html at all
+static void test_pack_root(void) {
+    char base[700], pack[800], romfs[900], html[900], doc[1000], htdocs[1100], page[1200], dir[1024];
+    snprintf(base, sizeof base, "%s/packcase", g_tmp);
+    snprintf(pack, sizeof pack, "%s/pack", base);
+    snprintf(romfs, sizeof romfs, "%s/game/romfs", base);
+    snprintf(html, sizeof html, "%s/html", pack);
+    snprintf(doc, sizeof doc, "%s/html1/html-document", html);
+    snprintf(htdocs, sizeof htdocs, "%s/launcher_pause_menu.htdocs", doc);
+    snprintf(page, sizeof page, "%s/index.html", htdocs);
+    if (mkdirs(romfs) || mkdirs(htdocs) || touch(page)) { perror("make the pack tree"); return; }
+    setenv("DM_ROMFS", romfs, 1);
+    setenv("DM_HTML", html, 1);   // the pack's html/ root; there is no html beside the RomFS
+    CHECK(web_find("launcher_pause_menu.htdocs/index.html", dir, sizeof dir) && !strcmp(dir, doc),
+          "a pack html root with no html beside DM_ROMFS resolves html1/html-document: %s", dir);
+    use_root();
+}
+
 // Start hidden, show, messages both ways, the callback end
 static void test_hidden(void) {
     reset();
@@ -206,6 +224,7 @@ int main(void) {
     if (mkdirs(g_romfs) || mkdirs(parent) || touch(page) || touch(flat)) { perror("make the tree"); return 2; }
     web_page_set_ops(&ops);
     test_find();
+    test_pack_root();
     test_hidden();
     test_foreground();
     test_fail_hidden();

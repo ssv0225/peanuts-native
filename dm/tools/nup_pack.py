@@ -51,8 +51,9 @@ def discover(src, only):
     pk = []   # (kind, title id, version, flags, root Dir)
     def content(p):
         root = Dir(b'')
-        for sub in ('exefs', 'romfs'):
+        for sub in ('exefs', 'romfs', 'html'):   # PEANUTS: HtmlDocument trees beside exefs/ and romfs/ (android/NUP.md)
             if os.path.isdir(os.path.join(p, sub)): root.kids.append(tree(sub.encode(), os.path.join(p, sub)))
+        root.kids.sort(key=lambda k: k.name)   # SPEC §3.2: children in byte order (exefs, html, romfs)
         return root
     # the packages where scripts/pack_dump.py finds them, in either layout (the console's: <version folder>/program/0/, or the flattened one)
     root = lambda p: str(pack_dump.package_root(Path(p)))
