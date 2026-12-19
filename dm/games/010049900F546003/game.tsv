@@ -1,0 +1,33 @@
+# Provisional AArch32 architecture-prototype profile for program 3 of Super Mario 3D All-Stars (Super Mario Galaxy).
+# Identity, builds, module list and memory are measured; no playable status, catalog row or readiness claim.
+# The modules are 32-bit ARM (AArch32) ELF images and need the dedicated AOT AArch32 path; ordinary Android packing refuses them.
+
+# ---- Identity ----
+title_id	010049900F546003
+program_id	010049900F546003
+arch	32
+
+# ---- App ----
+program_of	010049900F546000
+name	Super Mario 3D All-Stars: Super Mario Galaxy
+ipa	SuperMarioGalaxy.ipa
+app_category	public.app-category.games
+pad_layout	full
+op_mode	handheld
+
+# ---- Versions ----
+build	v393216	1.1.4	main=1f1cb275438e7b0fc6bb2b3ccc7edc77	subsdk0=87513fab3620601795556b0b894b73ed	subsdk1=ed41ac97838b20bd85a54e6d7a0f4263	subsdk2=4141d0a75c8cb4f44763b6485ea8a52c	subsdk3=e9dd08f5194cddaeb8c67356fa5a9e98	subsdk4=67cbf90b3f82394207d70ee2dc38a2af	sdk=1b311275604e09eb7edb18727a97e51c
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 sdk
+romfs_marker	hagi.config
+zip_store	.szs:.bfsar:.bfstm:.gcm:.nro:.nrr:.mp4:.png:.metallib
+
+# ---- Memory (provisional bounds) ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

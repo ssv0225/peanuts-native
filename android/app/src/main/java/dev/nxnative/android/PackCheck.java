@@ -135,6 +135,26 @@ final class PackCheck {
     }
 
     private static Boolean codeNow(Context c, Pack p, File game) {
+        if (p.arch32) {   // the dedicated AArch32 pack: keys bind each module's translated outputs to the original NSO bytes; no A64 rewriter key
+            for (String m : p.modules) {
+                File kf = new File(p.dir, m + ".android.key");
+                if (!kf.isFile()) return null;
+                BuildCheck.Mod nso = mod(game, p.gameVersion(game), m);
+                if (nso.error != null || !nso.exists()) return null;
+                try {
+                    java.security.MessageDigest h = java.security.MessageDigest.getInstance("SHA-256");
+                    nso.hash(h);
+                    StringBuilder b = new StringBuilder();
+                    for (byte x : h.digest()) b.append(String.format("%02x", x & 0xff));
+                    String want = b.toString() + " arch32";
+                    String have = new String(Files.readAllBytes(kf.toPath()), StandardCharsets.UTF_8).trim();
+                    if (!want.equals(have)) return false;
+                } catch (IOException | java.security.NoSuchAlgorithmException e) {
+                    return null;
+                }
+            }
+            return true;
+        }
         Map<String, byte[]> t = tools(c);
         if (t == null) return null;
         String gd = "dm/games/" + p.titleId + "/";

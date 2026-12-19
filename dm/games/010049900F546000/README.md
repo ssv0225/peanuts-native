@@ -2,7 +2,7 @@
 
 <!-- PEANUTS: a Peanuts Native profile for the collection launcher. -->
 
-**Status: the launcher runs on update 1.1.4: the title screen, the tile menu with its movies and soundtrack player, and input, at 60 fps on the Thor. Selecting a game calls `oe::ExecuteProgram`, which starts that program in a new process on Android: menu -> Sunshine -> menu works on the Thor with the 16-byte launch parameter, previous program index and no stale save lock. The three games are separate programs (`010049900F546001` to `010049900F546003`); Sunshine (program 2) has a profile and pack in this tree, while programs 1 and 3 need theirs ([`NUP.md`](../../../peanuts-docs/development/android/NUP.md#programs)). This profile covers only the launcher.**
+**Status: the launcher runs on update 1.1.4: the title screen, the tile menu with its movies and soundtrack player, and input, at 60 fps on the Thor. Selecting a game calls `oe::ExecuteProgram`, which starts that program in a new process on Android: menu -> Sunshine -> menu works on the Thor with the 16-byte launch parameter, previous program index and no stale save lock. The three games are separate programs (`010049900F546001` to `010049900F546003`); Sunshine (program 2) has a profile and pack in this tree, while program 1 needs its ([`NUP.md`](../../../peanuts-docs/development/android/NUP.md#programs)). This profile covers only the launcher.**
 
 - SDK 10.8.1, NVN, Nintendo sead / agl / gsys, NintendoWare G3d / Ui2d / Vfx2 / Atk / Font. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`.
 - RomFS: 260 files, 1.15 GB. Shaders: 3,900 (3,067 pixel, 833 vertex; 550 variation pairs), from the `.zs` containers under `Lib/agl`, `Lib/gsys`, `ShaderData`, `Shader` and `Layout`, plus 40 in `main`.
