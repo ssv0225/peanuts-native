@@ -55,9 +55,17 @@ HLE_FORCE_BIG("_ZN2nn2ec24ShowShopAddOnContentListEv", "shop applet, out of scop
 // Super Kirby Clash and Star Fox wait on the purchased-item notification after account selection / boot. The guest SDK's initializer
 // uses an AOC service session which the offline host does not open. There are no purchases to enqueue: give every
 // watcher the same borrowed, unsignalled SystemEvent for the life of the process, including after reinitialization.
-static _Alignas(16) uint8_t purchase_event[0x80];
+// On AArch32 a guest SystemEventType must live in the 32-bit guest window (a host static address is not reachable by guest code).
+static uint8_t *guest_event32(uint8_t *host_mem, uint8_t **slot) {
+    if (!g_is_arm32) return host_mem;
+    if (!*slot) *slot = (uint8_t *)arm32_ptr(arm32_alloc_aux(0x80, 16));
+    return *slot;
+}
+static _Alignas(16) uint8_t purchase_event_mem[0x80];
+static uint8_t *purchase_event;
+static uint8_t *purchase_event_get(void) { return guest_event32(purchase_event_mem, &purchase_event); }
 static pthread_once_t purchase_event_once = PTHREAD_ONCE_INIT;
-static void bind_purchase_event(void) { hle_bind_system_event(purchase_event, 0); }
+static void bind_purchase_event(void) { hle_bind_system_event(purchase_event_get(), 0); }
 HLE_FORCE("_ZN2nn2ec24InitializePurchasedEventEv", "offline purchased-item queue is empty", void, h_ec_InitPurchased, void) {}
 HLE_FORCE("_ZN2nn2ec27InitializeAllPurchasedEventEv", "offline purchased-item queue is empty for every application", void, h_ec_InitAllPurchased, void) {}
 HLE_FORCE("_ZN2nn2ec27InitializeAllPurchasedEventERKNS_13ApplicationIdE", "offline purchased-item queue is empty for this application", void, h_ec_InitAppPurchased, const void *app) { (void)app; }
@@ -65,7 +73,7 @@ HLE_FORCE("_ZN2nn2ec33InitializePermanentPurchasedEventEv", "offline purchased-i
 HLE_FORCE("_ZN2nn2ec22FinalizePurchasedEventEv", "offline purchased-item queue has no service session to close", void, h_ec_FinalizePurchased, void) {}
 HLE_FORCE("_ZN2nn2ec17GetPurchasedEventEv", "borrow the offline queue's unsignalled event", void *, h_ec_GetPurchased, void) {
     pthread_once(&purchase_event_once, bind_purchase_event);
-    return purchase_event;
+    return purchase_event_get();
 }
 HLE_FORCE("_ZN2nn2ec20PopPurchasedItemInfoEPNS0_17PurchasedItemInfoE", "no offline purchases to pop", unsigned, h_ec_PopPurchased, void *out) { (void)out; return 0; }
 HLE_FORCE("_ZN2nn2ec20PopPurchasedItemInfoEPNS0_17PurchasedItemInfoERKNS_7account3UidE", "no user offline purchases to pop", unsigned, h_ec_PopPurchasedUid, void *out, const void *uid) { (void)out; (void)uid; return 0; }
@@ -142,6 +150,10 @@ static Result ngc_v_check(void *self, uint32_t *masks, uint32_t pat, const void 
 static Result ngc_v_mask(void *self, int *masked, void *text, uint32_t region) { (void)self; (void)text; (void)region; if (masked) *masked = 0; return RES_OK; }
 static void *ngc_vtable(void) {
     enum { NV = 40 }; static void *vt[NV + 2]; static int built;
+    if (g_is_arm32) {
+        static int said; if (!said++) LOG("[RED] ngc: the ProfanityFilter host vtable is A64-only (host pointers are 64-bit); AArch32 objects keep the SDK vtable");
+        return NULL;
+    }
     if (built) return built > 0 ? &vt[2] : NULL;
     void **sdk = guest_sym("_ZTVN2nn3ngc15ProfanityFilterE");
     if (!sdk) { built = -1; LOG("[RED] ProfanityFilter: the SDK has no vtable symbol; objects keep none"); return NULL; }
@@ -166,6 +178,14 @@ static void *ngc_vtable(void) {
     return &vt[2];
 }
 HLE_FORCE("_ZN2nn3ngc15ProfanityFilterC1Ev", "profanity filter, the word list is in a system save; the host builds none and gives the object a host vtable", void, h_ngc_Ctor, void *self) {
+    if (g_is_arm32) {
+        // 32-bit vtable pointer: the SDK vtable itself (offset-to-top + typeinfo = 8 bytes before the slots).
+        // The host's all-clearing vtable cannot be expressed in guest memory on AArch32.
+        ngc_vtable();
+        void *sdk = guest_sym("_ZTVN2nn3ngc15ProfanityFilterE");
+        if (sdk && self) { uint32_t vt32 = arm32_addr(sdk) + 0x08; memcpy(self, &vt32, sizeof vt32); }
+        return;
+    }
     void *vt = ngc_vtable(); if (vt && self) memcpy(self, &vt, sizeof vt);
 }
 HLE_FORCE("_ZN2nn3ngc15ProfanityFilterD1Ev", "profanity filter", void, h_ngc_Dtor, void *self) { (void)self; }
@@ -227,9 +247,11 @@ HLE_FORCE("_ZN2nn10streamplay24CreateIndividualDisplaysEi", "guest displays: non
 HLE_FORCE("_ZN2nn10streamplay25DestroyIndividualDisplaysEv", "guest displays: none (no guest)", void, h_stpl_DestroyDisplays, void) {}
 HLE_FORCE("_ZN2nn10streamplay21GetNativeWindowHandleENS0_7GuestIdE", "guest window: none (no guest)", void *, h_stpl_NativeWindow, int guest) { (void)guest; return NULL; }
 // The connection state change event: a host-owned SystemEvent, bound on first use and never signaled (the state never changes)
-static uint8_t g_stpl_ev[0x80] __attribute__((aligned(16)));
+static uint8_t g_stpl_ev_mem[0x80] __attribute__((aligned(16)));
+static uint8_t *g_stpl_ev;
 HLE_FORCE("_ZN2nn10streamplay30GetConnectionStateChangedEventEv", "streamplay connection state event: bound, never signaled", void *, h_stpl_ConnEv, void) {
-    hle_bind_system_event(g_stpl_ev, 0); return g_stpl_ev; }
+    uint8_t *ev = guest_event32(g_stpl_ev_mem, &g_stpl_ev);
+    hle_bind_system_event(ev, 0); return ev; }
 HLE_FORCE("_ZN2nn10streamplay18GetConnectionStateEPNS0_15ConnectionStateE", "streamplay connection state: not connected (0)", void, h_stpl_ConnState, uint32_t *s) { *s = 0; }
 static _Atomic uint32_t g_stpl_styles, g_stpl_hold;
 HLE_FORCE("_ZN2nn10streamplay29SetSupportedGuestNpadStyleSetENS_4util10BitFlagSetILi32ENS_3hid12NpadStyleTagEEE", "guest pad styles: kept for the getter", void, h_stpl_SetStyles, uint32_t s) { g_stpl_styles = s; }

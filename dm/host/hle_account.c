@@ -65,6 +65,13 @@ static void users_load(void) {
     }
 }
 static void users(void) { pthread_once(&g_users_once, users_load); }
+// The handle holds the Uid and the SDK's session word (4-byte pointer on AArch32, 8-byte on AArch64). The host writes the marker only into the low word on AArch32:
+// an 8-byte store at +16 would cross the 4-byte pointer into padding or past a 20-byte guest UserHandle.
+static void userhandle_set(UserHandle *h, const Uid *uid) {
+    h->v[0] = uid->v[0]; h->v[1] = uid->v[1];
+    if (g_is_arm32) { uint32_t m = (uint32_t)HANDLE_MAGIC; memcpy((uint8_t *)h + 16, &m, sizeof m); }
+    else h->v[2] = HANDLE_MAGIC;
+}
 static int user_index(const Uid *u) { users(); if (!u) return -1; for (int k = 0; k < g_nusers; k++) if (uid_eq(&g_users[k].uid, u)) return k; return -1; }
 
 // A user's save directory under the application's save directory base (DM_SAVE, no trailing slash): base itself for k_uid (the save every earlier run kept) and for no user
@@ -125,17 +132,17 @@ HLE_FORCE("_ZN2nn7account12PopOpenUsersEPiPNS0_10UserHandleEi", "users opened by
 // Hand the open users to the next program of a multi-program application (Octopath Traveler 0 imports it with oe::ExecuteProgram): the host runs one program, so there is nothing to hand over
 HLE_FORCE("_ZN2nn7account13PushOpenUsersEv", "hand the open users to the next program: the host runs only this one", void, h_acc_PushOpen, void) {}
 HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "user preselected at launch: DM_USER (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) {
-    users(); h->v[0] = g_users[g_def].uid.v[0]; h->v[1] = g_users[g_def].uid.v[1]; h->v[2] = HANDLE_MAGIC; return 1;
+    users(); userhandle_set(h, &g_users[g_def].uid); return 1;
 }
 // The aborting form (Super Mario Odyssey, SDK 7): without the hook the SDK's IPC call fails and aborts with no message. In SDK 6 the same symbol returns a Result, and Fire Emblem: Three Houses
 // skips its save mount when it is non-zero (main+0x53b7e0); returning void left the handle pointer in w0, so the game never mounted "save" and its loading screen waited forever for save:/system.
 // It returns 0 now, which SDK 7+ callers ignore
 HLE_FORCE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", "user preselected at launch: DM_USER (returns a Result in SDK 6, later versions abort on failure)", Result, h_acc_OpenPre, UserHandle *h) {
-    users(); h->v[0] = g_users[g_def].uid.v[0]; h->v[1] = g_users[g_def].uid.v[1]; h->v[2] = HANDLE_MAGIC; return RES_OK;
+    users(); userhandle_set(h, &g_users[g_def].uid); return RES_OK;
 }
 HLE_FORCE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", "last opened user: the preselected user (Super Mario Odyssey)", Result, h_acc_LastOpened, Uid *out) { users(); *out = g_users[g_def].uid; return RES_OK; }
 HLE_FORCE("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE", "open user; the handle holds the Uid itself", Result, h_acc_OpenUser, UserHandle *h, const Uid *uid) {
-    h->v[0] = uid->v[0]; h->v[1] = uid->v[1]; h->v[2] = HANDLE_MAGIC; return RES_OK;
+    userhandle_set(h, uid); return RES_OK;
 }
 HLE_FORCE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", "gets the Uid from the handle", Result, h_acc_GetUserId, Uid *out, const UserHandle *h) {
     // PEANUTS begin(upstream-candidate): nxnative 84e63860 (issue #239), the host's marker check removed

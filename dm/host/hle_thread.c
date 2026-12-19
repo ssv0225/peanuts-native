@@ -20,6 +20,10 @@
 #include <unistd.h>
 #include <stdatomic.h>
 
+// The module table is loader.c's in the host; these weak empty definitions let host unit tests link hle_thread.c alone (module_of is stubbed there).
+__attribute__((weak)) module_t *g_mod;
+__attribute__((weak)) int g_nmod;
+
 #define R_TIMEOUT     0xEA01u   // Kernel module 1, description 117
 #define R_CANCELLED   0xEC01u   // 118
 #define R_BAD_HANDLE  0xE401u   // 114
@@ -93,6 +97,10 @@ typedef struct thr {
     _Atomic int svc_state;
     const uint32_t *whs; int whn;   // WaitSynchronization's handle array (guest memory, valid while the thread waits there): a signal wakes only waiters that hold the signalled object
     int ctx_ok; uint64_t ctx_x[29], ctx_fp, ctx_lr, ctx_sp, ctx_pc; uint32_t ctx_pstate, ctx_fpcr, ctx_fpsr; __uint128_t ctx_v[32];
+    // AArch32 capture: ctx_x[0..12] = r0..r12, ctx_sp/lr/pc = r13/r14/r15, ctx_pstate = CPSR (NZCV, Q/GE, Thumb T), ctx_v[0..15] = d0..d31,
+    // ctx_fpsr = full FPSCR (ctx_fpcr = its control bits), tpidr = TPIDRURW. ctx_arm32 marks it for the 0x158-byte AArch32 ThreadContext.
+    int ctx_arm32; uint32_t ctx_arm32_fpexc, ctx_arm32_tpidr;
+    _Atomic int arm_svc;       // this AArch32 thread is inside an SVC routed through svc_thread (hle_arm32.c bypasses the A64 gate); ctx_* holds its entry context
     pthread_cond_t pcv;
     uint32_t woke_by;          // the guest thread whose wake() ended the current wait (its handle; 0 = a host thread or a timeout)
     uint64_t gw_ns, gw_max_ns; uint32_t gw_max_by; int gw_max_kind;
@@ -655,6 +663,11 @@ static void *thread_main(void *p) {
     pthread_mutex_lock(&G); while (!t->started) pthread_cond_wait(&t->cv, &G); t->entered = 1; pthread_mutex_unlock(&G);
     { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); plat_thread_set_name(hn); }   // the guest's name (set before StartThread) for sample / Instruments
     core_lock_take(t);   // PEANUTS: DM_CORE_LOCK
+    if (g_is_arm32) {
+        arm32_thread_init((uint32_t)(t->stack_top - (uintptr_t)g_guest32_base));
+        arm32_call((uint32_t)(t->entry - (uintptr_t)g_guest32_base), (uint32_t)t->arg, 0, 0, 0);
+        die("guest32 thread entry returned");
+    }
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
@@ -696,25 +709,111 @@ static _Atomic uint64_t g_xcode_lo, g_xcode_hi;
 void dm_guest_code_range(uint64_t lo, uint64_t hi) { atomic_store(&g_xcode_hi, hi); atomic_store(&g_xcode_lo, lo); }
 static int guest_code_extra(uint64_t pc) { uint64_t lo = atomic_load(&g_xcode_lo); return lo && pc >= lo && pc < atomic_load(&g_xcode_hi); }
 // PEANUTS end
+// Guest code of a host PC: a module's A64 code, a companion helper's range, or an AArch32 module's translated code. Returns 1 for guest code; for an AArch32
+// translated PC, *arm32_pc receives the guest .text address (Thumb bit kept when odd) and tr becomes 1.
+static int guest_code_pc(uint64_t host_pc, uint32_t *arm32_pc, int *tr) {
+    *tr = 0;
+    if (module_of((void *)host_pc) || guest_code_extra(host_pc)) return 1;
+    if (g_is_arm32 && dm_arm32_tr_lookup(host_pc, arm32_pc, NULL)) { *tr = 1; return 1; }
+    return 0;
+}
+// AArch32 register/control capture for pause/context: host translated execution keeps guest r0..r12, sp, lr in w0..w14, NZCV in the host pstate, Q/GE in w21,
+// d0..d31 in v0..v15, and the remaining guest CPU state in this thread's arm32_ctx_t. AArch32 Horizon ThreadContext is 0x158 bytes (libvapours svc_types_common.hpp).
+static void arm32_ctx_store(thr_t *t, const uint32_t r[16], uint32_t cpsr, uint32_t fpscr, const uint8_t *v, uint32_t fpexc, uint32_t tpidr) {
+    memset(t->ctx_x, 0, sizeof t->ctx_x);
+    for (int i = 0; i < 13; i++) t->ctx_x[i] = r[i];
+    t->ctx_fp = r[11]; t->ctx_lr = r[14]; t->ctx_sp = r[13]; t->ctx_pc = r[15]; t->ctx_pstate = cpsr;
+    memset(t->ctx_v, 0, sizeof t->ctx_v);
+    memcpy(t->ctx_v, v, 16 * 16);   // q0..q15 = d0..d31; v16..v31 are translator scratch, not guest state
+    t->ctx_fpcr = fpscr & 0x07C00000u; t->ctx_fpsr = fpscr;   // A64-style control view plus the whole AArch32 FPSCR
+    t->ctx_arm32_fpexc = fpexc; t->ctx_arm32_tpidr = tpidr; t->ctx_arm32 = 1;
+}
+static uint32_t arm32_fpscr_now(const arm32_ctx_t *ac) {
+    // VMSR stores the whole FPSCR; VFP comparisons update only its NZCV copy (arm32_entry.S/arm32_xlate.c); combine both.
+    return (ac->fpscr & 0x0FFFFFFFu) | (ac->fpscr_nzcv & 0xF0000000u);
+}
+static uint32_t arm32_cpsr(uint32_t nzcv, uint32_t q_ge, int thumb) {
+    return (nzcv & 0xF0000000u) | (q_ge & 0x080F0000u) | 0x10u | (thumb ? 0x20u : 0u);   // N31 Z30 C29 V28; Q27; GE19:16; mode User; T5
+}
+static void arm32_ctx_capture_signal(thr_t *t, ucontext_t *uc, uint32_t guest_pc) {
+    uint32_t r[16];
+    for (int i = 0; i < 13; i++) r[i] = (uint32_t)PLAT_UC_X(uc, i);
+    r[13] = (uint32_t)PLAT_UC_X(uc, 13); r[14] = (uint32_t)PLAT_UC_X(uc, 14); r[15] = guest_pc;
+    uint32_t fpscr = 0, tpidr = 0;
+    const arm32_ctx_t *ac = arm32_thread_ctx();
+    if (ac) { fpscr = arm32_fpscr_now(ac); tpidr = ac->tpidrurw; }
+    __uint128_t v[32]; memcpy(v, PLAT_UC_V(uc), sizeof v);
+    arm32_ctx_store(t, r, arm32_cpsr((uint32_t)PLAT_UC_CPSR(uc), (uint32_t)PLAT_UC_X(uc, 21), guest_pc & 1u), fpscr, (const uint8_t *)v, 0, tpidr);
+}
+static void arm32_ctx_capture_svc(thr_t *t, const arm32_ctx_t *ac) {
+    uint32_t r[16];
+    memcpy(r, ac->r, sizeof r);
+    arm32_ctx_store(t, r, arm32_cpsr(ac->nzcv, ac->q_ge, r[15] & 1u), arm32_fpscr_now(ac), ac->v, 0, ac->tpidrurw);
+}
+// hle_arm32.c calls svc_dispatch directly without the A64 gate. svc_thread wraps the thread/synchronization SVCs it handles so an AArch32 thread inside one
+// counts as stopped for SetThreadActivity/dm_guest_stop_all, with its entry context available to GetThreadContext3, and waits at the SVC exit while paused.
+// Open: SVCs outside this set (memory SVCs, nn::sf IPC 0x21/0x22 which hle_arm32.c dispatches itself, Break) still run as host code; a pause re-signals until the
+// thread returns to translated code. FPEXC is not tracked by the translator and is reported as 0 in the AArch32 ThreadContext.
+static int arm32_svc_handled(int num) {
+    switch (num) {
+    case 0x08: case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x10:
+    case 0x11: case 0x12: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D:
+    case 0x25: case 0x32: case 0x33: case 0x34: case 0x35: case 0x45: return 1;
+    default: return 0;
+    }
+}
+static void arm32_svc_enter(thr_t *t) {
+    if (!t || !g_is_arm32) return;
+    arm32_ctx_t *ac = arm32_thread_ctx();
+    if (!ac) return;   // no AArch32 register file on this thread: do not claim an exact SVC stop
+    arm32_ctx_t snap = *ac;
+    if (dm_core_excl_held && dm_core_excl_release) dm_core_excl_release();
+    core_lock_give(t);
+    pthread_mutex_lock(&G);
+    arm32_ctx_capture_svc(t, &snap);
+    t->ctx_ok = 1;
+    atomic_fetch_add(&t->arm_svc, 1);
+    atomic_fetch_or(&t->svc_state, 1);
+    t->svc_pc = snap.r[15]; t->svc_x18 = 0;
+    if (atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0)) qos_apply(t);
+    if (t->pause_req && !t->paused) { t->paused = 1; pthread_cond_broadcast(&t->pcv); }
+    pthread_mutex_unlock(&G);
+}
+static void arm32_svc_leave(thr_t *t) {
+    if (!t || !g_is_arm32 || atomic_load(&t->arm_svc) <= 0) return;
+    core_lock_take(t);
+    pthread_mutex_lock(&G);
+    int left = atomic_fetch_sub(&t->arm_svc, 1) - 1;
+    if (left <= 0) {
+        while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); pthread_cond_wait(&t->pcv, &G); }
+        t->paused = 0; t->ctx_ok = 0; t->ctx_arm32 = 0; atomic_fetch_and(&t->svc_state, ~1);
+    }
+    pthread_mutex_unlock(&G);
+}
 static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
     (void)sig; (void)si;
     thr_t *t = pthread_getspecific(g_keythr);
-    if (!t || !atomic_load(&t->pause_req) || atomic_load(&t->svc_regs)) return;
+    if (!t || !atomic_load(&t->pause_req) || atomic_load(&t->svc_regs) || atomic_load(&t->arm_svc)) return;
     ucontext_t *uc = uc_;
-    if (!module_of((void *)PLAT_UC_PC(uc)) && !guest_code_extra(PLAT_UC_PC(uc))) return;   // in host code: do not stop; the requester resends   // PEANUTS: a companion's helper code is guest code too (guest_code_extra)
+    uint32_t arm32_pc = 0; int tr = 0;
+    if (!guest_code_pc(PLAT_UC_PC(uc), &arm32_pc, &tr)) return;   // in host code: do not stop; the requester resends
     pthread_mutex_lock(&G);
     if (t->pause_req) {
-        for (int i = 0; i < 29; i++) t->ctx_x[i] = PLAT_UC_X(uc, i);
-        // x18 is the Apple platform register: the rewriter keeps the guest's x18 in its thread slot (patch_nso.py K18), and compiled game code may hold an object pointer there,
-        // which a collector scanning this context (IL2CPP's, through GetThreadContext3) would otherwise not see. The rewriter's x18 sequences also park two registers up to 24 bytes
-        // below sp for a few instructions, so the reported sp is 32 bytes lower: the collector scans the stack upward from it, and a few extra words cost a conservative scan nothing
-        t->ctx_x[18] = (uint64_t)(uintptr_t)dm_slot_get(18);
-        t->ctx_fp = PLAT_UC_FP(uc); t->ctx_lr = PLAT_UC_LR(uc);
-        t->ctx_sp = PLAT_UC_SP(uc) - 32; t->ctx_pc = PLAT_UC_PC(uc); t->ctx_pstate = (uint32_t)PLAT_UC_CPSR(uc);
-        memcpy(t->ctx_v, PLAT_UC_V(uc), sizeof t->ctx_v); t->ctx_fpcr = PLAT_UC_FPCR(uc); t->ctx_fpsr = PLAT_UC_FPSR(uc);
+        if (tr) arm32_ctx_capture_signal(t, uc, arm32_pc);
+        else {
+            for (int i = 0; i < 29; i++) t->ctx_x[i] = PLAT_UC_X(uc, i);
+            // x18 is the Apple platform register: the rewriter keeps the guest's x18 in its thread slot (patch_nso.py K18), and compiled game code may hold an object pointer there,
+            // which a collector scanning this context (IL2CPP's, through GetThreadContext3) would otherwise not see. The rewriter's x18 sequences also park two registers up to 24 bytes
+            // below sp for a few instructions, so the reported sp is 32 bytes lower: the collector scans the stack upward from it, and a few extra words cost a conservative scan nothing
+            t->ctx_x[18] = (uint64_t)(uintptr_t)dm_slot_get(18);
+            t->ctx_fp = PLAT_UC_FP(uc); t->ctx_lr = PLAT_UC_LR(uc);
+            t->ctx_sp = PLAT_UC_SP(uc) - 32; t->ctx_pc = PLAT_UC_PC(uc); t->ctx_pstate = (uint32_t)PLAT_UC_CPSR(uc);
+            memcpy(t->ctx_v, PLAT_UC_V(uc), sizeof t->ctx_v); t->ctx_fpcr = PLAT_UC_FPCR(uc); t->ctx_fpsr = PLAT_UC_FPSR(uc);
+            t->ctx_arm32 = 0; t->ctx_arm32_fpexc = t->ctx_arm32_tpidr = 0;
+        }
         t->ctx_ok = 1; t->paused = 1; pthread_cond_broadcast(&t->pcv);
         while (t->pause_req) pthread_cond_wait(&t->pcv, &G);
-        t->paused = 0; t->ctx_ok = 0;
+        t->paused = 0; t->ctx_ok = 0; t->ctx_arm32 = 0;
     }
     pthread_mutex_unlock(&G);
 }
@@ -722,9 +821,10 @@ static void on_pause_sig(int sig, siginfo_t *si, void *uc_) {
 static void on_preempt_sig(int sig, siginfo_t *si, void *uc_) {
     (void)sig; (void)si;
     thr_t *t = pthread_getspecific(g_keythr);
-    if (!t || !atomic_exchange(&t->preempt_req, 0) || t->clk < 0 || atomic_load(&t->svc_regs)) return;
+    if (!t || !atomic_exchange(&t->preempt_req, 0) || t->clk < 0 || atomic_load(&t->svc_regs) || atomic_load(&t->arm_svc)) return;
     ucontext_t *uc = uc_;
-    if (!module_of((void *)PLAT_UC_PC(uc)) && !guest_code_extra(PLAT_UC_PC(uc))) return;   // in host code: not stopped there (the waiter signals again)
+    uint32_t arm32_pc = 0; int tr = 0;
+    if (!guest_code_pc(PLAT_UC_PC(uc), &arm32_pc, &tr)) return;   // in host code: not stopped there (the waiter signals again)
     int e = errno; core_lock_give(t); core_lock_take(t); errno = e;
 }
 static void preempt_install(void) {
@@ -817,6 +917,21 @@ void dm_guest_resume_all(void) { world_release(); pthread_mutex_unlock(&G); pthr
 // recorded on entry (nat_sp, less 1 KiB for the frames of the wait itself; its registers were saved by the host frames above that or are not known: the stack is what is
 // looked at). A thread of which none of these is known counts as inside. Threads the host made for itself run on and are not looked at
 static int in_range(uint64_t v, uint64_t lo, uint64_t hi) { return v >= lo && v < hi; }
+static int stack_in_range32(uint32_t sp, uint64_t top, uint64_t lo, uint64_t hi) {   // AArch32: 32-bit guest addresses and 4-byte stack words
+    if (!g_guest32_base || hi > 0xffffffffull || lo > hi) return 0;
+    uint64_t b = (uint64_t)(uintptr_t)g_guest32_base;
+    uint32_t sp32 = sp & ~3u, end = sp32 + (1u << 20);
+    if (top >= b && top <= b + 0x100000000ull) { uint64_t t32 = top - b; if (t32 > sp32 && t32 - sp32 <= (8ull << 20)) end = (uint32_t)t32; }
+    if (end < sp32) end = 0xffffffffu;
+    uint8_t buf[512];
+    for (uint32_t p = sp32; p < end; ) {
+        uint32_t n = 4096 - (p & 4095); if (n > end - p) n = end - p;
+        if (plat_mem_read(b + p, buf, n)) break;
+        for (uint32_t i = 0; i + 4 <= n; i += 4) { uint32_t v; memcpy(&v, buf + i, 4); if (in_range(v, lo, hi)) return 1; }
+        p += n;
+    }
+    return 0;
+}
 static int stack_in_range(uint64_t sp, uint64_t top, uint64_t lo, uint64_t hi) {
     // Read through the kernel, page by page, and ended by the first page that cannot be read: the thread may stand on a stack that is not the one it was created with
     // (a game's fibers), so nothing is assumed mapped between sp and a top. To the thread's own top when sp lies under it within 8 MB, else 1 MB up from sp
@@ -832,24 +947,39 @@ static int stack_in_range(uint64_t sp, uint64_t top, uint64_t lo, uint64_t hi) {
 }
 int dm_guest_stopped_in(uint64_t lo, uint64_t hi) {
     thr_t *me = pthread_getspecific(g_keythr); int n = 0;
+    if (g_is_arm32 && g_guest32_base) {   // AArch32 contexts carry 32-bit guest addresses; accept host-window bounds too
+        uint64_t b = (uint64_t)(uintptr_t)g_guest32_base;
+        if (lo >= b && hi <= b + 0x100000000ull && hi >= lo) { lo -= b; hi -= b; }
+    }
     for (thr_t *t = g_all; t; t = t->all) {
         if (t == me || !t->started || t->exited || t->host_owned) continue;
-        const uint64_t *r = atomic_load(&t->svc_regs); int hit = 0; uint64_t sp = 0;
+        const uint64_t *r = atomic_load(&t->svc_regs); int hit = 0, sp32 = 0; uint64_t sp = 0;
         if (r) { hit = in_range(t->svc_pc, lo, hi); for (int i = 0; i < 31 && !hit; i++) hit = in_range(r[i], lo, hi); sp = r[99]; }
-        else if (t->ctx_ok) { hit = in_range(t->ctx_pc, lo, hi) || in_range(t->ctx_lr, lo, hi) || in_range(t->ctx_fp, lo, hi); for (int i = 0; i < 29 && !hit; i++) hit = in_range(t->ctx_x[i], lo, hi); sp = t->ctx_sp; }
+        else if (t->ctx_ok) { hit = in_range(t->ctx_pc, lo, hi) || in_range(t->ctx_lr, lo, hi) || in_range(t->ctx_fp, lo, hi); for (int i = 0; i < 29 && !hit; i++) hit = in_range(t->ctx_x[i], lo, hi); sp = t->ctx_sp; sp32 = t->ctx_arm32; }
         else if (t->native_wait && t->nat_sp) { if (t->nat_ctx_ok && (in_range(t->nat_pc, lo, hi) || in_range(t->nat_lr, lo, hi) || in_range(t->nat_fp, lo, hi))) hit = 1; sp = t->nat_sp - 1024; }   // PEANUTS(upstream-candidate)
         else hit = 1;
-        if (!hit && sp) hit = stack_in_range(sp, t->stack_top, lo, hi);
+        if (!hit && sp) hit = sp32 ? stack_in_range32((uint32_t)sp, t->stack_top, lo, hi) : stack_in_range(sp, t->stack_top, lo, hi);
         n += hit;
     }
     return n;
 }
 // PEANUTS end
-// Horizon svc::ThreadContext (arm64, 0x320 bytes)
+// Horizon svc::ThreadContext: arm64 0x320 bytes; AArch32 0x158 bytes (libvapours svc_types_common.hpp, AArch32 branch)
 typedef struct { uint64_t r[29], fp, lr, sp, pc; uint32_t pstate, pad; __uint128_t v[32]; uint32_t fpcr, fpsr; uint64_t tpidr; } hz_ctx_t;
 _Static_assert(sizeof(hz_ctx_t) == 0x320, "ThreadContext");
-static void ctx_fill(const thr_t *t, hz_ctx_t *o) {   // holding G, t is stopped
-    memset(o, 0, sizeof *o);
+typedef struct { uint32_t r[13], sp, lr, pc, cpsr, pad; uint64_t fpu_registers[32]; uint32_t fpscr, fpexc, tpidr; } hz_ctx32_t;
+_Static_assert(sizeof(hz_ctx32_t) == 0x158, "ThreadContext (AArch32)");
+static void ctx_fill(const thr_t *t, void *out) {   // holding G, t is stopped, exact context checked by caller
+    if (g_is_arm32) {
+        hz_ctx32_t *o = out; memset(o, 0, sizeof *o);
+        for (int i = 0; i < 13; i++) o->r[i] = (uint32_t)t->ctx_x[i];
+        o->sp = (uint32_t)t->ctx_sp; o->lr = (uint32_t)t->ctx_lr; o->pc = (uint32_t)t->ctx_pc; o->cpsr = t->ctx_pstate;
+        // 16 q-registers (v in the runtime) are the 32 64-bit AArch32 VFP d-registers
+        memcpy(o->fpu_registers, t->ctx_v, sizeof o->fpu_registers);
+        o->fpscr = t->ctx_fpsr; o->fpexc = t->ctx_arm32_fpexc; o->tpidr = t->ctx_arm32_tpidr;
+        return;
+    }
+    hz_ctx_t *o = out; memset(o, 0, sizeof *o);
     const uint64_t *r = atomic_load(&t->svc_regs);
     if (r) {   // gate frame: x0..x30 at +0, q0..q31 at +256, nzcv / fpsr / fpcr at +768 / +776 / +784, the gate block's sp at +792 (the guest's sp before the gate block's push less 16)
         for (int i = 0; i < 29; i++) o->r[i] = r[i];
@@ -973,6 +1103,19 @@ uint32_t svc_thread_main_init(void) {
     plat_thread_set_name("0x1001 main thread");
     LOG("main guest thread QoS %#x (priority %d)", t->qos, t->prio);
     return t->handle;
+}
+// Register a host-spawned pthread (e.g. dm_guest_thread_spawn on 32-bit ARM) as a host-owned guest thread
+// so re-entrant SDK calls (nn::os::SignalEvent, locks, etc.) can invoke Horizon SVCs on it cleanly.
+void dm_thread_register_host(int prio) {
+    thr_t *t = calloc(1, sizeof *t); if (!t) die("host thread calloc");
+    wait_cv_init(&t->cv); pthread_cond_init(&t->pcv, NULL);
+    t->started = t->entered = t->host_owned = 1;
+    t->prio = prio; t->core = 0; t->mask = 1;
+    t->pt = pthread_self(); t->mport = plat_thread_of(t->pt); t->host_work = &dm_host_work;
+    t->born_ns = now_ns();
+    pthread_mutex_lock(&G); t->handle = h_new(O_THREAD, t); t->id = g_next_id++; t->all = g_all; g_all = t; pthread_mutex_unlock(&G);
+    pthread_setspecific(g_keythr, t);
+    guest_thread_init(); guest_thread_set_id(t->id);
 }
 
 static uint64_t g_main_yield_n, g_main_yield_ns;   // Written only by the guest main thread; the diagnostic line reads it on the same thread
@@ -1448,6 +1591,8 @@ static int hist_svc(int num) {
 }
 // PEANUTS end
 int svc_thread(int num, uint64_t *regs) {
+    thr_t *arm32_t = (g_is_arm32 && arm32_svc_handled(num)) ? pthread_getspecific(g_keythr) : NULL;
+    if (arm32_t) arm32_svc_enter(arm32_t);
     // PEANUTS: the call's arguments, before the result overwrites them (the history above)
     thr_t *hme = hist_svc(num) ? pthread_getspecific(g_keythr) : NULL; uint64_t ha0 = regs[0], ha1 = regs[1]; uint32_t hn0 = 0;
     if (hme) { hn0 = hme->nmade; hme->w_dur = 0; hme->woke_by = 0; }
@@ -1466,6 +1611,7 @@ int svc_thread(int num, uint64_t *regs) {
         if (w) { g_preempt_n++; g_preempt_ns += now_ns() - t0; }
     }
     if (me) { me->yield_pending = 0; me->hand_epoch++; }   // the handoff is complete: threads this one made runnable no longer hold it
+    if (arm32_t) arm32_svc_leave(arm32_t);
     return r;
 }
 static int svc_thread_impl(int num, uint64_t *regs) {
@@ -1561,9 +1707,16 @@ static int svc_thread_impl(int num, uint64_t *regs) {
     case 0x33: {  // GetThreadContext3(x0 out ThreadContext*, w1 thread): only for stopped threads
         pthread_mutex_lock(&G);
         thr_t *t = h_get((uint32_t)regs[1], O_THREAD); int64_t r = 0;
+        void *out = (void *)(uintptr_t)regs[0];
         if (!t) r = R_BAD_HANDLE;
         else if (!t->paused) r = R_BAD_STATE;
-        else ctx_fill(t, (hz_ctx_t *)regs[0]);
+        else if (g_is_arm32) {   // AArch32 callers pass a 32-bit guest pointer and expect the 0x158-byte AArch32 ThreadContext
+            uint32_t p = (uint32_t)regs[0];
+            out = arm32_ptr(p);
+            if (!p) r = 0xCC01;
+            else if (!out || !t->ctx_ok || !t->ctx_arm32) r = R_BAD_STATE;   // no exact AArch32 context: fail, do not return a zero context
+            else ctx_fill(t, out);
+        } else ctx_fill(t, out);
         pthread_mutex_unlock(&G);
         regs[0] = (uint64_t)r; return 1;
     }
@@ -1735,12 +1888,22 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
     if (wh) return;
     if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
-    static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
-    if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
-                   getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
-    uint32_t r = create(ev, autoclear, 1);
-    if (r) die("CreateSystemEvent failed %#x", r);
-    wh = getw(ev);
+    if (g_is_arm32) {
+        void *c_p = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+        void *g_p = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
+        if (!c_p || !g_p) die("CreateSystemEvent/GetWritableHandleOfSystemEvent missing (arm32)");
+        uint32_t ev32 = (uint32_t)((uintptr_t)ev - (uintptr_t)g_guest32_base);
+        uint32_t r = arm32_call((uint32_t)((uintptr_t)c_p - (uintptr_t)g_guest32_base), ev32, (uint32_t)autoclear, 1, 0);
+        if (r) die("CreateSystemEvent failed %#x", r);
+        wh = arm32_call((uint32_t)((uintptr_t)g_p - (uintptr_t)g_guest32_base), ev32, 0, 0, 0);
+    } else {
+        static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
+        if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+                       getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+        uint32_t r = create(ev, autoclear, 1);
+        if (r) die("CreateSystemEvent failed %#x", r);
+        wh = getw(ev);
+    }
     pthread_mutex_lock(&g_se_lock);
     if (g_nse >= (int)(sizeof g_se / sizeof g_se[0])) die("SystemEvent binding table full");
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;

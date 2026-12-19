@@ -12,12 +12,53 @@ typedef AudioUnit au_t; typedef OSStatus au_status_t;
 typedef struct aa_out *au_t; typedef int32_t au_status_t;   // an AAudio stream per output (below), in the AudioUnit's place
 #endif
 #include <stdatomic.h>
+#include <stddef.h>
 #include <unistd.h>
 
 enum { FMT_PCM16 = 2, STATE_STARTED = 0, STATE_STOPPED = 1, RATE = 48000 };
 enum { BK_NONE, BK_AU, BK_NULL };   // what is consuming an output's queue right now (aout.backend)
 
 typedef struct { void *ptr; uint64_t cap, size; } gbuf;     // The first 24 bytes written into the guest AudioOutBuffer
+// nn::audio::AudioOutBuffer is 0x28 bytes in both ABIs, with the same field offsets. Verified from the AArch32 SDK
+// (Super Mario 3D All-Stars program 3, sdk.bin): SetAudioOutBufferInfo (sdk+0x14b0d0) stores the pointer at +0x08
+// (zeroing +0x0c), buffer_size at +0x10 (zeroing +0x14) and data_size at +0x18 (zeroing +0x1c); the getters load
+// +0x08 / +0x10 / +0x18; AudioBufferList<AudioOutBuffer>::push_back (sdk+0x14b050) clears next at +0x00 and
+// data_offset at +0x20; AppendAudioOutBuffer passes sizeof 0x28 to the service. The guest data pointer is 32-bit at
+// +0x08; buffer_size and data_size keep their 8-byte slots with a zero high word, and data_offset is a 32-bit word
+// at +0x20 followed by 4 bytes of padding (struct alignment 8).
+enum { GBUF_OFF_PTR = 0, GBUF_OFF_CAP = 8, GBUF_OFF_SIZE = 16, GBUF_BYTES = 24 };
+enum { A32_AOUT_NEXT = 0x00, A32_AOUT_PTR = 0x08, A32_AOUT_CAP = 0x10, A32_AOUT_SIZE = 0x18, A32_AOUT_OFFSET = 0x20, A32_AOUT_BYTES = 0x28 };
+_Static_assert(sizeof(gbuf) == GBUF_BYTES && offsetof(gbuf, ptr) == GBUF_OFF_PTR && offsetof(gbuf, cap) == GBUF_OFF_CAP &&
+               offsetof(gbuf, size) == GBUF_OFF_SIZE, "host gbuf layout");
+_Static_assert(A32_AOUT_PTR + 8 <= A32_AOUT_CAP && A32_AOUT_CAP + 8 <= A32_AOUT_SIZE && A32_AOUT_SIZE + 8 <= A32_AOUT_OFFSET &&
+               A32_AOUT_OFFSET + 4 <= A32_AOUT_BYTES, "A32 AudioOutBuffer layout");
+static int gbuf_guest32(const void *b) {
+    return g_is_arm32 && b && (uintptr_t)b >= (uintptr_t)g_guest32_base && (uintptr_t)b < (uintptr_t)g_guest32_base + 0x100000000ULL;
+}
+static uint8_t *gbuf_data(const void *b) {
+    if (gbuf_guest32(b)) { uint32_t off = 0; memcpy(&off, (const uint8_t *)b + A32_AOUT_PTR, 4); return arm32_ptr(off); }
+    return b ? ((const gbuf *)b)->ptr : NULL;
+}
+static uint64_t gbuf_cap(const void *b) {
+    if (gbuf_guest32(b)) { uint64_t v = 0; memcpy(&v, (const uint8_t *)b + A32_AOUT_CAP, 8); return v; }
+    return b ? ((const gbuf *)b)->cap : 0;
+}
+static uint64_t gbuf_size(const void *b) {
+    if (gbuf_guest32(b)) { uint64_t v = 0; memcpy(&v, (const uint8_t *)b + A32_AOUT_SIZE, 8); return v; }
+    return b ? ((const gbuf *)b)->size : 0;
+}
+static void gbuf_set(void *b, void *p, uint64_t cap, uint64_t size) {
+    if (gbuf_guest32(b)) {
+        uint8_t *q = (uint8_t *)b;
+        uint32_t off = arm32_addr(p), zero32 = 0, cap32 = (uint32_t)cap, size32 = (uint32_t)size;
+        memcpy(q + A32_AOUT_PTR, &off, 4); memcpy(q + A32_AOUT_PTR + 4, &zero32, 4);
+        memcpy(q + A32_AOUT_CAP, &cap32, 4); memcpy(q + A32_AOUT_CAP + 4, &zero32, 4);
+        memcpy(q + A32_AOUT_SIZE, &size32, 4); memcpy(q + A32_AOUT_SIZE + 4, &zero32, 4);
+        memcpy(q + A32_AOUT_OFFSET, &zero32, 4);
+        return;
+    }
+    gbuf *g = (gbuf *)b; g->ptr = p; g->cap = cap; g->size = size;
+}
 #define QMAX 64
 #define RELMAX QMAX                    // Released max = number of in-flight buffers (the game must take a buffer back before it can append again), same limit as pending
 typedef struct { uint64_t calls, count, qsum, underruns, zero_bytes, xruns; uint32_t fmin, fmax, gap_max_us, gaps; } audio_stats;   // gaps: callbacks more than 40 ms apart
@@ -109,10 +150,10 @@ static uint64_t pull_x(aout *a, uint8_t *dst, uint64_t n, int pad) {   // PEANUT
             if (qh == qt && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) { atomic_fetch_add(&a->under_n, 1); atomic_fetch_add(&a->under_b, n); }
             memset(dst, 0, n); break; }
         gbuf *b = a->q[qh & (QMAX - 1)];
-        uint64_t k = b->size - a->pos; if (k > n) k = n;
-        memcpy(dst, (uint8_t *)b->ptr + a->pos, k);
+        uint64_t bsz = gbuf_size(b), k = bsz - a->pos; if (k > n) k = n;
+        memcpy(dst, gbuf_data(b) + a->pos, k);
         dst += k; n -= k; a->pos += k;
-        if (a->pos >= b->size) {
+        if (a->pos >= bsz) {
             uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_relaxed);
             uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_acquire);
             if (rw - rr == RELMAX) die("AudioOut released queue overflow");
@@ -722,17 +763,17 @@ HLE_FORCE("_ZN2nn5audio17GetAudioOutVolumeEPKNS0_8AudioOutE", "output volume", f
     uint32_t b = atomic_load_explicit(&ao(g)->vol, memory_order_relaxed); float v; memcpy(&v, &b, 4); return v;
 }
 
-HLE_FORCE("_ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm", "buffer description; written into the first 24 bytes of the guest struct", void, h_au_SetBuf, gbuf *b, void *p, uint64_t cap, uint64_t size) {
-    b->ptr = p; b->cap = cap; b->size = size;
+HLE_FORCE("_ZN2nn5audio21SetAudioOutBufferInfoEPNS0_14AudioOutBufferEPvmm", "buffer description; written into the guest AudioOutBuffer", void, h_au_SetBuf, gbuf *b, void *p, uint64_t cap, uint64_t size) {
+    gbuf_set(b, p, cap, size);
 }
-HLE_FORCE("_ZN2nn5audio28GetAudioOutBufferDataPointerEPKNS0_14AudioOutBufferE", "buffer data pointer", void *, h_au_BufPtr, const gbuf *b) { return b->ptr; }
-HLE_FORCE("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE", "buffer data size", uint64_t, h_au_BufSize, const gbuf *b) { return b->size; }
+HLE_FORCE("_ZN2nn5audio28GetAudioOutBufferDataPointerEPKNS0_14AudioOutBufferE", "buffer data pointer", void *, h_au_BufPtr, const gbuf *b) { return gbuf_data(b); }
+HLE_FORCE("_ZN2nn5audio25GetAudioOutBufferDataSizeEPKNS0_14AudioOutBufferE", "buffer data size", uint64_t, h_au_BufSize, const gbuf *b) { return gbuf_size(b); }
 HLE_FORCE("_ZN2nn5audio20AppendAudioOutBufferEPNS0_8AudioOutEPNS0_14AudioOutBufferE", "append a buffer to play", unsigned, h_au_Append, void *g, gbuf *b) {
     aout *a = ao(g);
     // Diagnostic switch DM_AUDIO_DUMP=<file>: every PCM block the game appends is written out as is (16-bit, 48 kHz, channel count per the OpenAudioOut log, usually 6). Used to judge "did a given sound play or not":
     // cross-correlate the original game's audio against it (this is how the tier-one drop sound was verified). The file is opened only when the variable is set; when unset this costs only one extra cached check
     { static FILE *df; static int on = -1; if (on < 0) { const char *e = getenv("DM_AUDIO_DUMP"); on = e != NULL; if (on && !(df = fopen(e, "wb"))) LOG("[RED] DM_AUDIO_DUMP cannot open %s", e); }
-      if (df && b && b->ptr && b->size) fwrite(b->ptr, 1, (size_t)b->size, df); }
+      if (df && b && gbuf_data(b) && gbuf_size(b)) fwrite(gbuf_data(b), 1, (size_t)gbuf_size(b), df); }
     pthread_mutex_lock(&a->m);
     uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_acquire);

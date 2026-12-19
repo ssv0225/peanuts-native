@@ -30,12 +30,17 @@ static _Atomic int g_ntf_opmode, g_ntf_perfmode, g_ntf_gfxscale;          // onl
 // which does not clear it, then pops until the queue is empty; when the event was only ever signalled, the first focus change on iOS left it set and the thread spun on a core
 // (995 ms/s, 5-6 W on an iPhone). The count is read and the event set or cleared under g_mq_lock, so a push racing a pop cannot leave it cleared over a queued notification
 // (lock order g_mq_lock → G → g_se_lock; nothing takes g_mq_lock while holding G)
-static uint8_t g_mq_ev[0x80] __attribute__((aligned(16)));
+static uint8_t g_mq_ev_mem[0x80] __attribute__((aligned(16)));
+static uint8_t *g_mq_ev;   // AArch32: guest SystemEventType must live in the 32-bit guest window
+static uint8_t *mq_event(void) {
+    if (!g_mq_ev) g_mq_ev = g_is_arm32 ? (uint8_t *)arm32_ptr(arm32_alloc_aux(0x80, 16)) : g_mq_ev_mem;
+    return g_mq_ev;
+}
 static _Atomic int g_mq_ev_on;
 static void mq_ev_sync(void) {
     if (!atomic_load(&g_mq_ev_on)) return;
     pthread_mutex_lock(&g_mq_lock);
-    if (g_mqn) hle_signal_system_event(g_mq_ev); else hle_clear_system_event(g_mq_ev);
+    if (g_mqn) hle_signal_system_event(mq_event()); else hle_clear_system_event(mq_event());
     pthread_mutex_unlock(&g_mq_lock);
 }
 static void mq_push_(uint32_t m);
@@ -452,10 +457,13 @@ HLE_FORCE_BIG("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue 
         if (h_oe_TryPopMsg(&m)) return m;   // another thread may have taken it in between: wait again
     }
 }
+// The ARM32 bridge cannot pass a host event pointer; the blocking pop runs the host wait directly.
+uint32_t arm32_pop_notification(void) { return h_oe_PopMsg(); }
 HLE_FORCE("_ZN2nn2oe27GetNotificationMessageEventEv", "notification event: the host's auto-clear SystemEvent, signalled while the queue holds notifications", void *, h_oe_GetMsgEv, void) {
     pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that wait on the event and pop only once it fires (Monster Hunter Rise)
-    if (!atomic_load(&g_mq_ev_on)) { hle_bind_system_event(g_mq_ev, 1); atomic_store(&g_mq_ev_on, 1); mq_ev_sync(); }   // bound on the game's thread (it runs SDK code)
-    return g_mq_ev;
+    uint8_t *ev = mq_event();
+    if (!atomic_load(&g_mq_ev_on)) { hle_bind_system_event(ev, 1); atomic_store(&g_mq_ev_on, 1); mq_ev_sync(); }   // bound on the game's thread (it runs SDK code)
+    return ev;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at
 HLE_FORCE("_ZN2nn2oe28SetResumeNotificationEnabledEb", "resume notification switch; the host expresses resume as focus notification 15", void, h_oe_SetResumeNtf, unsigned on) { (void)on; }

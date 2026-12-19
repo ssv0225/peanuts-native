@@ -103,7 +103,10 @@ HLE_FORCE("_ZN2nn4time25AdjustableUserSystemClock14GetCurrentTimeEPNS0_9PosixTim
 // 2 = the adjustable one; 0, the system tick, before that), and std::chrono::system_clock::now() throws on its failure. The SDK's getters ask the time service: Ace Attorney Investigations
 // Collection called std::terminate at its first real-time read, right after the first-boot language dialog (main+0x3f3f68; found by armyja, GitHub issue #18). The host user clock, to the nanosecond
 static int h_time_timespec(int64_t *ts) {
-    host_now(&ts[0], &ts[1], NULL); return 0;   // PEANUTS: DM_FIXED_TIME is applied in host_now (issue #329)
+    int64_t sec, nsec; host_now(&sec, &nsec, NULL);   // PEANUTS: DM_FIXED_TIME is applied in host_now (issue #329)
+    if (g_is_arm32) { int32_t v[2] = {(int32_t)sec, (int32_t)nsec}; memcpy(ts, v, sizeof v); }   // AArch32 struct timespec: 32-bit time_t and long
+    else { ts[0] = sec; ts[1] = nsec; }
+    return 0;
 }
 HLE_FORCE("_ZN2nn4time41GetStandardUserSystemClockCurrentTimespecEP8timespec", "C library real-time clock from the user clock → host real time", int, h_time_StdTimespec, int64_t *ts) { return h_time_timespec(ts); }
 HLE_FORCE("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec", "C library real-time clock from the adjustable user clock → host real time", int, h_time_AdjTimespec, int64_t *ts) { return h_time_timespec(ts); }
@@ -112,7 +115,10 @@ HLE_FORCE("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec",
 // → std::terminate). The host's monotonic clock answers, as clock_gettime's steadiness wants (PEANUTS: not the steady time points' real-time clock, which moves when the phone's
 // clock is set; frame timers measure with this one, issue #329)
 static int h_time_mono_timespec(int64_t *ts) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); ts[0] = t.tv_sec; ts[1] = t.tv_nsec; return 0;
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    if (g_is_arm32) { int32_t v[2] = {(int32_t)t.tv_sec, (int32_t)t.tv_nsec}; memcpy(ts, v, sizeof v); }   // AArch32 struct timespec is 8 bytes
+    else { ts[0] = t.tv_sec; ts[1] = t.tv_nsec; }
+    return 0;
 }
 HLE_FORCE("_ZN2nn4time37GetStandardSteadyClockCurrentTimespecEP8timespec", "C library monotonic clock from the steady clock → host monotonic time", int, h_time_MonoTimespec, int64_t *ts) { return h_time_mono_timespec(ts); }
 // User clock context (0x20 bytes: s64 offset + the steady time point it was made at; user time = offset + a steady time point of the same source ID, the snapshot below fills its +0x00 the same way).
@@ -233,11 +239,49 @@ HLE_FORCE("_ZN2nn4time18ToPosixTimeFromUtcERKNS0_12CalendarTimeE", "UTC calendar
 }
 // Local time conversion is forced onto the host libc: the SDK's own localtime / localtime_r / mktime have no time zone data and always use UTC
 // (a game's local timestamps were off by the time zone's offset). The SDK on a real Switch converts by the system time zone, so only following the host system time zone here is consistent;
-// the host TZ normally = the system time zone, and is pinned to UTC only for deterministic comparison with DM_FIXED_TIME (main.c). The struct tm layout is the same on both sides (9 ints, long offset, time zone name pointer).
+// the host TZ normally = the system time zone, and is pinned to UTC only for deterministic comparison with DM_FIXED_TIME (main.c). On AArch64 both sides have the same struct tm (9 ints, 64-bit long offset, pointer zone).
+// AArch32 has a different guest struct tm (44 bytes: 9 ints, 32-bit tm_gmtoff at +0x24, 32-bit tm_zone at +0x28, 32-bit time_t; verified in the SDK A32 disassembly), so localtime/localtime_r/mktime marshal it.
 // gmtime / gmtime_r / timegm are UTC anyway and are not taken over. The same-named pass-through entries in hle_table.c only take effect when the symbol has no definition (the SDK defines them), hence HLE_FORCE
-HLE_FORCE("localtime", "local time → host localtime (follows the system time zone)", struct tm *, h_localtime, const int64_t *t) { time_t v = (time_t)*t; return localtime(&v); }
-HLE_FORCE("localtime_r", "local time → host localtime_r (follows the system time zone)", struct tm *, h_localtime_r, const int64_t *t, struct tm *out) { time_t v = (time_t)*t; return localtime_r(&v, out); }
-HLE_FORCE("mktime", "local calendar → absolute seconds, host mktime (follows the system time zone)", int64_t, h_mktime, struct tm *tm) { return (int64_t)mktime(tm); }
+typedef struct { int32_t sec, min, hour, mday, mon, year, wday, yday, isdst, gmtoff; uint32_t zone; } tm32_t;
+_Static_assert(sizeof(tm32_t) == 44, "AArch32 struct tm");
+static void tm32_to_host(const void *src, struct tm *dst) {
+    tm32_t g; memcpy(&g, src, sizeof g); memset(dst, 0, sizeof *dst);
+    dst->tm_sec = g.sec; dst->tm_min = g.min; dst->tm_hour = g.hour; dst->tm_mday = g.mday; dst->tm_mon = g.mon;
+    dst->tm_year = g.year; dst->tm_wday = g.wday; dst->tm_yday = g.yday; dst->tm_isdst = g.isdst;
+}
+static void host_to_tm32(const struct tm *src, void *dst) {
+    tm32_t g = {src->tm_sec, src->tm_min, src->tm_hour, src->tm_mday, src->tm_mon, src->tm_year,
+                src->tm_wday, src->tm_yday, src->tm_isdst, (int32_t)src->tm_gmtoff, arm32_dup_str(src->tm_zone ? src->tm_zone : "UTC")};
+    memcpy(dst, &g, sizeof g);
+}
+static time_t h_time_arg(const int64_t *t) {
+    if (!t) return 0;
+    if (!g_is_arm32) return (time_t)*t;
+    int32_t v; memcpy(&v, t, sizeof v); return (time_t)v;   // AArch32 time_t is 32-bit
+}
+HLE_FORCE("localtime", "local time → host localtime (follows the system time zone)", struct tm *, h_localtime, const int64_t *t) {
+    time_t v = h_time_arg(t); struct tm *r = localtime(&v);
+    if (!r || !g_is_arm32) return r;
+    static __thread uint32_t tm32;
+    if (!tm32) tm32 = arm32_alloc_aux(sizeof(tm32_t), 8);
+    if (!tm32) return NULL;
+    host_to_tm32(r, arm32_ptr(tm32));
+    return (struct tm *)arm32_ptr(tm32);
+}
+HLE_FORCE("localtime_r", "local time → host localtime_r (follows the system time zone)", struct tm *, h_localtime_r, const int64_t *t, struct tm *out) {
+    time_t v = h_time_arg(t);
+    if (!g_is_arm32) return localtime_r(&v, out);
+    if (!out) return NULL;
+    struct tm host; if (!localtime_r(&v, &host)) return NULL;
+    host_to_tm32(&host, out);
+    return out;
+}
+HLE_FORCE("mktime", "local calendar → absolute seconds, host mktime (follows the system time zone)", int64_t, h_mktime, struct tm *tm) {
+    if (!g_is_arm32) return (int64_t)mktime(tm);
+    if (!tm) return -1;
+    struct tm host; tm32_to_host(tm, &host);
+    return (int64_t)mktime(&host);
+}
 // PEANUTS begin: the periodic benefit claim (a game's daily reward check against the user clock). The SDK's own version asks the time service session the host never
 // opens (nn::time::Initialize is taken over above), so NN_SDK_REQUIRES(g_pStaticService) aborted with "Result 0": Xenoblade Chronicles X: Definitive Edition 1.0.2 stopped
 // a minute into play once its save turns the check on (issue #162; caller main+0x13ca180). The claim context lives in the game's save in the SDK's private layout, so it is

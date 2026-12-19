@@ -17,7 +17,7 @@ GAME_H = ../gen/$(GAME)/game_profile.h
 WEAK_HOST = -Wl,-U,_vka_swap_rb
 
 run: $(B)/t_touch_hist   # PEANUTS: hle_touch.c touch_history (a prerequisite of run; its line in the recipe below runs it)
-run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_opus_hw $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid
+run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_opus_hw $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_pctl $(B)/t_sf $(B)/t_sf_a32 $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_haptics_apple $(B)/t_cheats $(B)/t_pad_hid
 	$(B)/t_language
 	$(B)/t_heap_size
 	$(B)/t_touch
@@ -53,6 +53,7 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_preempt --all-peers
 	$(B)/t_pctl
 	$(B)/t_sf
+	$(B)/t_sf_a32
 	$(B)/t_time
 	$(B)/t_shared_font
 	$(B)/t_system_event
@@ -79,6 +80,9 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 	$(B)/t_pack_modules
 	$(B)/t_game_args
 	$(B)/t_symbols
+	$(B)/t_arm32_reloc
+	$(B)/t_arm32_xlate $(B)/arm32_xlate
+	$(B)/t_vka_a32
 	$(B)/t_android_av
 	$(B)/t_android_input
 	$(B)/t_android_shlib
@@ -140,6 +144,25 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 run: $(B)/t_nro
 run: $(B)/t_pack_modules
 run: $(B)/t_game_args
+run: $(B)/t_arm32_reloc
+run: $(B)/t_arm32_xlate $(B)/arm32_xlate
+run: $(B)/t_vka_a32
+run: vka-a32-layout
+$(B)/t_arm32_reloc: t_arm32_reloc.c t_arm32_reloc_arm.c ../loader.c ../dm.h ../hle.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_arm32_reloc.c t_arm32_reloc_arm.c
+# AArch32 translator native test: the assembly file needs ELF symbol names on Android, Mach-O names on Apple
+ANDROID_TEST := $(shell [ -n "$$ANDROID_ROOT" ] && echo 1)
+ifeq ($(ANDROID_TEST),1)
+ARM32_ASM = $(B)/arm32_entry_elf.S
+$(B)/arm32_entry_elf.S: ../arm32_entry.S ../../../android/host/macho_asm_to_elf.py | $(B)
+	python3 ../../../android/host/macho_asm_to_elf.py ../arm32_entry.S $@
+else
+ARM32_ASM = ../arm32_entry.S
+endif
+$(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
+	$(CLANG) -O2 -Wall -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
+$(B)/t_arm32_xlate: t_arm32_xlate.c $(ARM32_ASM) ../arm32.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format -I.. -o $@ t_arm32_xlate.c $(ARM32_ASM)
 run: $(B)/t_symbols
 $(B)/t_symbols: t_symbols.c ../hle.c ../loader.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_symbols.c
@@ -285,6 +308,12 @@ $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 $(B)/t_sf: t_sf.c ../hle_sf.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
+# AArch32 HIPC request/response path of hle_sf.c (32-bit descriptor addresses and reply special header)
+$(B)/t_sf_a32: t_sf_a32.c ../hle_sf.c ../hle.h ../dm.h ../arm32.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(if $(filter Linux,$(shell uname -s)),$(PN_ASIF) -D_GNU_SOURCE -lpthread) -I.. $(GINC) -o $@ t_sf_a32.c
+.PHONY: sf-a32
+sf-a32: $(B)/t_sf_a32
+	$(B)/t_sf_a32
 $(B)/t_shared_font: t_shared_font.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c
 run: $(B)/t_nv
@@ -488,6 +517,26 @@ $(B)/t_android_input: t_android_input.c ../android/input_map.c ../android/input_
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_android_input.c
 # The Android Vulkan replay's shader library reader and binding walker (dm/gfx/vk_android/vka_shlib.c, vka_bind.c) with the vendored zstd decoder, the older ABIs it plays (vka_abi_compat.h) and the write log's formats (vka_gml.h); DM_VK_SHLIB=<dmsh_vk.lib> adds the real library
 VKA = ../../gfx/vk_android
+# AArch32 guest-Vulkan ABI adapter synthetic self-test (ILP32 guest <-> LP64 host): no device or Android dependency
+$(B)/t_vka_a32: $(VKA)/tests/vka_a32_test.c $(VKA)/vka_a32.c $(VKA)/vka_a32.h $(VKA)/vka_a32_layout.h ../arm32.h | $(B)
+	$(CLANG) -std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-function -Wno-missing-field-initializers -I../../third_party/vulkan-headers/include -I.. -o $@ $(VKA)/vka_a32.c $(VKA)/tests/vka_a32_test.c
+# ILP32 layout check for the AArch32 Vulkan ABI structs: compile the layout header with the NDK armv7 clang when one is installed
+VKA_A32_NDK_DIR = $(lastword $(sort $(wildcard \
+  $(if $(ANDROID_NDK_HOME),$(ANDROID_NDK_HOME)) \
+  $(if $(ANDROID_HOME),$(ANDROID_HOME)/ndk/*) \
+  $(if $(ANDROID_SDK_ROOT),$(ANDROID_SDK_ROOT)/ndk/*) \
+  $(HOME)/Android/Sdk/ndk/*)))
+VKA_A32_NDK_BIN = $(lastword $(sort $(wildcard $(VKA_A32_NDK_DIR)/toolchains/llvm/prebuilt/*/bin)))
+VKA_A32_ARMV7_CLANG = $(firstword $(wildcard $(VKA_A32_NDK_BIN)/armv7a-linux-androideabi21-clang $(VKA_A32_NDK_BIN)/armv7a-linux-androideabi*-clang))
+.PHONY: vka-a32-layout
+vka-a32-layout:
+	@if [ -n "$(VKA_A32_ARMV7_CLANG)" ]; then \
+	  $(VKA_A32_ARMV7_CLANG) -std=gnu11 -fsyntax-only -I../../third_party/vulkan-headers/include -include $(VKA)/vka_a32_layout.h -x c /dev/null && \
+	  echo "vka_a32 layout check: PASS ($(notdir $(VKA_A32_ARMV7_CLANG)))"; \
+	else echo "vka_a32 layout check: skipped (armv7 NDK clang not found)"; fi
+.PHONY: vka-a32
+vka-a32: $(B)/t_vka_a32 vka-a32-layout
+	$(B)/t_vka_a32
 $(B)/zstddeclib.o: ../../third_party/zstd/zstddeclib.c | $(B)
 	$(CLANG) -O2 -w -c -o $@ $<
 $(B)/t_android_shlib: $(VKA)/vka_treg.h ../../gfx/nvn/nvn_dpool.h   # PEANUTS(upstream-candidate): sparse descriptor pages.

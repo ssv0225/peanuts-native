@@ -86,17 +86,44 @@ static void *watchdog_main(void *arg) {
     }
     return NULL;
 }
+// AArch32 guest state lives in a 4 GiB window (g_guest32_base): guest registers and
+// stack words are 32-bit offsets, and translated code runs from each module's tr_map.
+// Map a 32-bit guest value to its host address before module lookups; host pointers
+// (already in the window) and A64 addresses pass through unchanged.
+static uint64_t crash_guest_ptr(uint64_t a) {
+    if (!g_is_arm32 || !g_guest32_base || !a) return a;
+    uint64_t b = (uint64_t)(uintptr_t)g_guest32_base;
+    if (a >= b && a < b + 0x100000000ull) return a;
+    if (a < 0x100000000ull) return b + a;
+    return a;
+}
+static module_t *crash_tr_module(uint64_t pc, uint64_t *off) {
+    if (!g_is_arm32) return NULL;
+    for (int i = 0; i < g_nmod; i++) {
+        uint8_t *t = g_mod[i].tr_map;
+        if (!t) continue;
+        uint64_t lo = (uint64_t)(uintptr_t)t, hi = lo + g_mod[i].tr_map_size;
+        if (pc >= lo && pc < hi) {
+            uint64_t base = lo + 0x4000;
+            if (off) *off = pc >= base ? pc - base : 0;
+            return &g_mod[i];
+        }
+    }
+    return NULL;
+}
 void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
 #define off crash_off
-
-    module_t *m = module_of((void *)a);
+    uint64_t ga = crash_guest_ptr(a);
+    module_t *m = module_of((void *)ga);
+    uint64_t toff = 0; module_t *tm = m ? NULL : crash_tr_module(ga, &toff);
     Dl_info di;
-    if (m) fprintf(stderr, " %s%s%s+%#llx", tag, *tag ? "=" : "", m->name, a - (uint64_t)m->base);
-    else if (dladdr((void *)a, &di) && di.dli_sname) fprintf(stderr, " %s%s%s+%#lx", tag, *tag ? "=" : "", di.dli_sname, (unsigned long)(a - (uint64_t)di.dli_saddr));
+    if (m) fprintf(stderr, " %s%s%s+%#llx", tag, *tag ? "=" : "", m->name, ga - (uint64_t)(uintptr_t)m->base);
+    else if (tm) fprintf(stderr, " %s%s%s.tr+%#llx", tag, *tag ? "=" : "", tm->name, (unsigned long long)toff);
+    else if (dladdr((void *)ga, &di) && di.dli_sname) fprintf(stderr, " %s%s%s+%#lx", tag, *tag ? "=" : "", di.dli_sname, (unsigned long)(ga - (uint64_t)di.dli_saddr));
     // PEANUTS(upstream-candidate): general host fix, not Peanuts-specific — prints lib+offset for a stripped (hidden-visibility) build, where dladdr finds no symbol name.
-    else if (dladdr((void *)a, &di) && di.dli_fname && di.dli_fbase) {   // a stripped library (the host builds hidden): its file and the offset in it, for a symbolizer on the unstripped build
+    else if (dladdr((void *)ga, &di) && di.dli_fname && di.dli_fbase) {   // a stripped library (the host builds hidden): its file and the offset in it, for a symbolizer on the unstripped build
         const char *s = strrchr(di.dli_fname, '/');
-        fprintf(stderr, " %s%s%#llx (%s+%#lx)", tag, *tag ? "=" : "", a, s ? s + 1 : di.dli_fname, (unsigned long)(a - (uint64_t)di.dli_fbase));
+        fprintf(stderr, " %s%s%#llx (%s+%#lx)", tag, *tag ? "=" : "", a, s ? s + 1 : di.dli_fname, (unsigned long)(ga - (uint64_t)di.dli_fbase));
     }
     else fprintf(stderr, " %s%s%#llx", tag, *tag ? "=" : "", a);
 }
@@ -112,6 +139,20 @@ void dm_backtrace(uint64_t fp) {
         off("", ra);
         if (nfp <= fp) break;
         fp = nfp;
+    }
+    fputc('\n', stderr);
+}
+// AArch32 frame chain: [fp]=previous fp, [fp+4]=return address, 32-bit guest values.
+static void backtrace32(uint32_t fp, uint32_t lr) {
+    fprintf(stderr, "[dm] bt(arm32):");
+    off("lr", lr);
+    for (int i = 0; i < 32 && fp && !(fp & 3); i++) {
+        uint32_t w[2];
+        void *p = arm32_ptr(fp);
+        if (!p || plat_mem_read((uint64_t)(uintptr_t)p, w, sizeof w)) break;
+        off("", w[1]);
+        if (w[0] <= fp) break;
+        fp = w[0];
     }
     fputc('\n', stderr);
 }
@@ -261,16 +302,46 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     funlockfile(stderr);
     diag_flush_repeats(1);   // PEANUTS: #976, the game log's pending repeat count; trylock, never blocks here
-    fprintf(stderr, "[dm] CRASH sig=%d", sig);
-    off("addr", (uint64_t)si->si_addr); off("pc", PLAT_UC_PC(uc)); off("lr", PLAT_UC_LR(uc));
-    fprintf(stderr, " sp=%#llx\n", (unsigned long long)PLAT_UC_SP(uc));
-    for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, (unsigned long long)PLAT_UC_X(uc, i), i % 6 == 5 ? "\n" : " ");
+    int a32_guest = crash_tr_module(PLAT_UC_PC(uc), NULL) != NULL;
+    fprintf(stderr, "[dm] CRASH%s sig=%d", a32_guest ? " (arm32)" : "", sig);
+    off("addr", (uint64_t)si->si_addr); off("pc", PLAT_UC_PC(uc));
+    off("lr", a32_guest ? PLAT_UC_X(uc, 14) : PLAT_UC_LR(uc));
+    fprintf(stderr, " sp=%#llx\n", (unsigned long long)(a32_guest ? (uint64_t)PLAT_UC_X(uc, 13) : PLAT_UC_SP(uc)));
+    if (a32_guest) for (int i = 0; i < 13; i++) fprintf(stderr, "r%d=%#llx%s", i, (unsigned long long)(uint32_t)PLAT_UC_X(uc, i), i % 6 == 5 ? "\n" : " ");
+    else for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, (unsigned long long)PLAT_UC_X(uc, i), i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");
     crash_fault_where(sig, si, (sig == SIGSEGV || sig == SIGBUS) ? (int)((PLAT_UC_ESR(uc) >> 6) & 1) : 0);
     // PEANUTS: which guest thread crashed and the game code it came from (a pc in the host or a driver names none), and the main module's build ID, which the game's
     // offsets belong to. One line, read by the log digest (dm/tools/log_digest.py, LogDigest) for the error's technical line
     {   char tb[200]; const char *mb = dm_main_build();
         fprintf(stderr, "[dm] crash thread: %s; main build %s\n", g_thread_line && g_thread_line(tb, sizeof tb) ? tb : "not a guest thread", *mb ? mb : "-"); }
+    if (a32_guest) {
+        // AArch32 translated code keeps guest r0..r12, sp and lr in w0..w14 (w13 = guest sp, w14 = guest lr)
+        for (int i = 0; i < 13; i++) {
+            uint32_t a = (uint32_t)PLAT_UC_X(uc, i), w[6];
+            if (a < 0x1000 || (a & 3)) continue;
+            void *p = arm32_ptr(a);
+            if (!p || plat_mem_read((uint64_t)(uintptr_t)p, w, sizeof w)) continue;
+            fprintf(stderr, "[dm] *r%d:", i);
+            for (int k = 0; k < 6; k++) off("", w[k]);
+            fputc('\n', stderr);
+        }
+        uint32_t sp32 = (uint32_t)PLAT_UC_X(uc, 13), fp32 = (uint32_t)PLAT_UC_X(uc, 11);
+        if (!fp32 || !module_of((void *)(uintptr_t)crash_guest_ptr(fp32)))
+            fp32 = (uint32_t)PLAT_UC_X(uc, 7);   // Thumb frame pointer (r7)
+        backtrace32(fp32, (uint32_t)PLAT_UC_X(uc, 14));
+        fprintf(stderr, "[dm] stack scan (arm32) sp=%#x:", sp32);
+        int n = 0;
+        for (int i = 0; i < 512 && n < 24; i++) {
+            uint32_t a = sp32 + (uint32_t)i * 4, v = 0;
+            void *p = arm32_ptr(a);
+            if (!p || plat_mem_read((uint64_t)(uintptr_t)p, &v, sizeof v)) break;
+            if (v < 0x1000 || (v & 3)) continue;
+            module_t *m = module_of((void *)(uintptr_t)crash_guest_ptr(v));
+            if (m) { fprintf(stderr, " [%+d]%s+%#llx", i * 4, m->name, (unsigned long long)(crash_guest_ptr(v) - (uint64_t)(uintptr_t)m->base)); n++; }
+        }
+        fputc('\n', stderr);
+    } else {
     // What the registers point at: the first six words of each readable target (read with vm_read_overwrite, which fails instead of faulting); a word inside a module prints as a module offset, so an object's vtable names its class
     for (int i = 0; i < 29; i++) {
         uint64_t a = PLAT_UC_X(uc, i), w[6];
@@ -295,6 +366,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
         }
         fputc('\n', stderr); }
+    }
     if (g_dump_hook) g_dump_hook();
 #if PLAT_ANDROID
     // Hand the signal on to the handler that was there before ours (debuggerd's, behind ART's libsigchain), so the phone also writes a tombstone and logs a native backtrace with

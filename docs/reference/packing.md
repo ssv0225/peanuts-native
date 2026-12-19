@@ -46,6 +46,14 @@
 - **Checked:** the rewrite of Minecraft Dungeons II's `main`, `sdk` and `subsdk0` is byte-identical to the rewrite before (`.patched.bin`, `.sites.tsv`, `.changed.tsv`, `.fixups.tsv`, `.gates.tsv`, `.obs.tsv`, `.cuts.tsv`), so the earlier `patch_nso.py` and `nso_code.py` are in `dm/tools/rewriter_equiv` and existing packs stay current; `main` took 315 s instead of about 17 minutes (load 59 s, x18 23 s, scan 22 s, functions 101 s, sites 8 s, spin 96 s). Shader libraries built from the same keys with the threads and with the workers are byte-identical (every file of the cache folder). Tests: `test_windows_parallel.py`.
 - **Found on:** [Minecraft Dungeons II](../../dm/games/0100A7C01B792000/README.md#found-on-this-game) (measured); applies to every game packed on Windows.
 
+## AArch32 prototype packs
+
+An AArch32 program (`main.npdm`'s 64-bit instruction flag clear) is packed by the dedicated prototype packer, not `pack_android.py`:
+
+`scripts/pack_android32.py <game folder | .nup> --program <n> [--version <v>] [--out <dir>] [--xlate <arm32_xlate>]`
+
+It requires a profile marked `arch 32`, checks the NPDM `META` header, metadata bit 0 clear, the program ID against `--program`, and that every module in the profile's `modules` row exists in the package's ExeFS. It translates each module offline with `dm/tools/arm32_thumb.py` and the `arm32_xlate` binary into `.bin`, `.tr.bin`, `.tr.idx`, `.fixups.tsv` and `.android.key` (`sha256(original module) + " arch32"`), derives the `build` rows in `pack.tsv` from the NSO headers (not from the profile), copies `game.tsv`, and writes `pack.tsv` (`format 1`, `target android`, `arch 32`, `title_id`, `name`, `version`, `modules`, module builds, `romfs`, and with `--program`: `program`, `application`, `romfs_program` and `packer` rows) to `<program ID>-work/android-pack32` by default. It refuses an output inside the repository. The pack has no shader library and is unsupported prototype work with no device validation; see [arm.md](arm.md) and [Super Mario 3D All-Stars: Super Mario Galaxy](../../dm/games/010049900F546003/README.md#pack-contract).
+
 ## IPA archives
 
 ### A streamed file changes size and the IPA fails its CRC check

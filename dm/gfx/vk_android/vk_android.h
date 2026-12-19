@@ -6,6 +6,16 @@ struct ANativeWindow;
 // PEANUTS: opt-in guest Vulkan. A WSI call holds its window generation until it returns.
 void *vka_guest_import(const char *name);
 int vka_guest_enabled(void);
+// PEANUTS: host procedure lookup for the AArch32 guest-Vulkan adapter, through the same loader/wrappers as direct ARM64 imports.
+// scope: 0 global, 1 instance, 2 device; handle is the host VkInstance / VkDevice or NULL for global.
+void *vka_guest_host_proc(int scope, void *handle, const char *name);
+// PEANUTS: AArch32 guest-Vulkan adapter integration (dm/gfx/vk_android/vka_a32_host.c).
+// ensure returns 1 when enabled and initialized, 0 when guest Vulkan is disabled (DM_GUEST_VULKAN / profile guest_vulkan), -1 on init failure.
+int vka_a32_host_ensure(void);
+uint32_t vka_a32_host_import_token(const char *name);
+struct arm32_ctx;
+int vka_a32_host_dispatch_token(uint32_t token, struct arm32_ctx *ctx);
+int vka_a32_host_dispatch_name_at_token(const char *name, uint32_t token, struct arm32_ctx *ctx);
 struct ANativeWindow *vka_guest_acquire_window(uint64_t *epoch);
 struct ANativeWindow *vka_guest_begin_wsi(uint64_t epoch);
 void vka_guest_end_wsi(void);
