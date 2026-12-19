@@ -163,6 +163,15 @@ final class Native {
     /** The join screen's own buttons: 0 cancel (Back), 1 OK, 2 the on-screen controls join as player 1 (nxhost_ctrl_button). */
     static native void ctrlButton(int what);
 
+    /** A content message from the offline HTML page (nx.sendMessage; WebPause → nxhost_web_message), UTF-8. */
+    static native void webMessage(byte[] msg);
+
+    /** The offline HTML page ended: its exit reason (0 end, 1 back, 3 callback URL, 4 window.close) and its last URL (null = none). */
+    static native void webEnded(int reason, byte[] url);
+
+    /** The offline HTML page could not be shown; the host's stand-in answers (nxhost_web_failed). */
+    static native void webFailed(byte[] why);
+
     /** Rumble (Rumble.java): the listener's onRumble(player, intensity, sharpness) gets every change of a player's vibration; set once, before start. False without rumble in this host. */
     static native boolean setRumbleListener(Object listener);
 

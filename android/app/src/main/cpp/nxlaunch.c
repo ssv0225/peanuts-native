@@ -28,6 +28,7 @@ int nxhost_main(int argc, char **argv);
 
 // ---- The host's launcher interface: the headers are the host's own, so a signature change there fails here at compile time; every entry point is weak ----
 #include "input_android.h"
+#include "web_android.h"
 #include "../../../../../dm/peanuts/peanuts_local.h"   // PEANUTS: pn_local_ipv4_at (log_env)
 #include "vk_android.h"
 #pragma weak nxhost_env_changed
@@ -88,6 +89,10 @@ void nxhost_fps_hold60_set(int on);   // hle_fpslock.c: a steps framework held a
 #pragma weak nxhost_ctrl_state
 #pragma weak nxhost_ctrl_button
 #pragma weak nxhost_exec_program_callback
+#pragma weak nxhost_web_callback
+#pragma weak nxhost_web_message
+#pragma weak nxhost_web_ended
+#pragma weak nxhost_web_failed
 
 // ---- Log: the host's stdout and stderr go straight into the log file (nothing is lost when the process dies), and a thread copies new lines to logcat ----
 // At the end of the file the thread sleeps until the file is written (inotify IN_MODIFY), not on a 20 ms timer: the timer woke it 50 times a second for the whole game,
@@ -337,6 +342,95 @@ static void ctrl_setup(JNIEnv *env) {
     g_cs_class = (*env)->NewGlobalRef(env, k); g_cs_changed = m;
     nxhost_ctrl_callback(ctrl_changed, NULL);
 }
+
+// ---- Offline HTML pages (nxhost_web_callback): WebPause opens the WebView on the UI thread and returns at once; the page's messages and its end come back through
+// Native.webMessage / webEnded / webFailed. Each call from a guest thread goes on a thread of this shim attached for the call, as the applets' calls do ----
+static jclass g_wp_class; static jmethodID g_wp_open, g_wp_show, g_wp_send, g_wp_close;
+static jbyteArray jbytes_n(JNIEnv *env, const char *s, size_t n) {
+    jbyteArray a = (*env)->NewByteArray(env, (jsize)n);
+    if (a && n && s) (*env)->SetByteArrayRegion(env, a, 0, (jsize)n, (const jbyte *)s);
+    return a;
+}
+typedef struct { const char *dir, *path, *callback; int hidden, delay, pulse, ok; } web_open_req;
+static void *web_open_thread(void *p) {
+    web_open_req *q = p; JNIEnv *env = NULL;
+    JavaVMAttachArgs a = {JNI_VERSION_1_6, "nxweb", NULL};
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, &a) != JNI_OK) { fprintf(stderr, "[RED] [nxlaunch] web page: cannot attach to the VM: the stand-in\n"); return NULL; }
+    jbyteArray dir = jbytes(env, q->dir), path = jbytes(env, q->path), cb = jbytes(env, q->callback);
+    q->ok = (*env)->CallStaticBooleanMethod(env, g_wp_class, g_wp_open, dir, path, cb, (jboolean)q->hidden, (jint)q->delay, (jint)q->pulse);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); fprintf(stderr, "[RED] [nxlaunch] web page: WebPause.open threw: the stand-in\n"); q->ok = 0; }
+    (*g_vm)->DetachCurrentThread(g_vm);
+    return NULL;
+}
+static int web_open(void *ctx, const char *dir, const char *path, const char *callback, int hidden, const dm_web_opts *o) {
+    (void)ctx; if (!g_wp_class) return -1;
+    web_open_req q = {dir, path, callback, hidden, o ? (int)o->repeat_delay : 0, o ? (int)o->repeat_pulse : 0, 0};
+    pthread_t t; int e = pthread_create(&t, NULL, web_open_thread, &q);
+    if (e) { fprintf(stderr, "[RED] [nxlaunch] web page: cannot start its thread: %s: the stand-in\n", strerror(e)); return -1; }
+    pthread_join(t, NULL);
+    return q.ok ? 0 : -1;
+}
+enum { WEB_SHOW = 0, WEB_SEND = 1, WEB_CLOSE = 2 };
+typedef struct { int op; const char *msg; size_t n; } web_op_req;
+static void *web_op_thread(void *p) {
+    web_op_req *q = p; JNIEnv *env = NULL;
+    JavaVMAttachArgs a = {JNI_VERSION_1_6, "nxweb", NULL};
+    if ((*g_vm)->AttachCurrentThread(g_vm, &env, &a) != JNI_OK) { fprintf(stderr, "[RED] [nxlaunch] web page: cannot attach to the VM\n"); return NULL; }
+    if (q->op == WEB_SHOW) (*env)->CallStaticVoidMethod(env, g_wp_class, g_wp_show);
+    else if (q->op == WEB_SEND) { jbyteArray m = jbytes_n(env, q->msg, q->n); (*env)->CallStaticVoidMethod(env, g_wp_class, g_wp_send, m); }
+    else (*env)->CallStaticVoidMethod(env, g_wp_class, g_wp_close);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionDescribe(env); (*env)->ExceptionClear(env); fprintf(stderr, "[RED] [nxlaunch] web page: WebPause.%s threw\n", q->op == WEB_SHOW ? "show" : q->op == WEB_SEND ? "send" : "close"); }
+    (*g_vm)->DetachCurrentThread(g_vm);
+    return NULL;
+}
+static void web_op(int op, const char *msg, size_t n) {
+    if (!g_wp_class) return;
+    web_op_req q = {op, msg, n};
+    pthread_t t; int e = pthread_create(&t, NULL, web_op_thread, &q);
+    if (e) { fprintf(stderr, "[RED] [nxlaunch] web page: cannot start its thread: %s\n", strerror(e)); return; }
+    pthread_join(t, NULL);   // the call only posts to the UI thread: it does not wait for the page
+}
+static void web_show(void *ctx) { (void)ctx; web_op(WEB_SHOW, NULL, 0); }
+static void web_send(void *ctx, const char *msg, size_t n) { (void)ctx; web_op(WEB_SEND, msg, n); }
+static void web_close(void *ctx) { (void)ctx; web_op(WEB_CLOSE, NULL, 0); }
+static void web_setup(JNIEnv *env) {
+    if (!nxhost_web_callback) { fprintf(stderr, "[nxlaunch] web page: not in this host (the stand-in answers)\n"); return; }
+    jclass k = (*env)->FindClass(env, "dev/nxnative/android/WebPause");
+    jmethodID open = k ? (*env)->GetStaticMethodID(env, k, "open", "([B[B[BZII)Z") : NULL;
+    jmethodID show = k ? (*env)->GetStaticMethodID(env, k, "show", "()V") : NULL;
+    jmethodID send = k ? (*env)->GetStaticMethodID(env, k, "send", "([B)V") : NULL;
+    jmethodID close = k ? (*env)->GetStaticMethodID(env, k, "close", "()V") : NULL;
+    if (!open || !show || !send || !close || (!g_vm && (*env)->GetJavaVM(env, &g_vm) != JNI_OK)) {
+        (*env)->ExceptionClear(env); fprintf(stderr, "[RED] [nxlaunch] web page: no WebPause methods: the stand-in answers\n"); return;
+    }
+    g_wp_class = (*env)->NewGlobalRef(env, k); g_wp_open = open; g_wp_show = show; g_wp_send = send; g_wp_close = close;
+    nxhost_web_callback(web_open, web_show, web_send, web_close, NULL);
+}
+static char *jbytes_text(JNIEnv *env, jbyteArray a, size_t *n) {   // UTF-8 bytes and their length, NUL-terminated; NULL for a null array
+    if (!a) return NULL;
+    jsize len = (*env)->GetArrayLength(env, a);
+    char *b = malloc((size_t)len + 1);
+    if (!b) return NULL;
+    if (len) (*env)->GetByteArrayRegion(env, a, 0, len, (jbyte *)b);
+    b[len] = 0;
+    if (n) *n = (size_t)len;
+    return b;
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_webMessage(JNIEnv *env, jclass cls, jbyteArray msg) {
+    (void)cls; size_t n = 0; char *b = jbytes_text(env, msg, &n);
+    if (b && nxhost_web_message) nxhost_web_message(b, n);
+    free(b);
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_webEnded(JNIEnv *env, jclass cls, jint reason, jbyteArray url) {
+    (void)cls; char *b = jbytes_text(env, url, NULL);
+    if (nxhost_web_ended) nxhost_web_ended((uint32_t)reason, b);
+    free(b);
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_webFailed(JNIEnv *env, jclass cls, jbyteArray why) {
+    (void)cls; char *b = jbytes_text(env, why, NULL);
+    if (nxhost_web_failed) nxhost_web_failed(b ? b : "?");
+    free(b);
+}
 JNIEXPORT jbyteArray JNICALL Java_dev_nxnative_android_Native_ctrlState(JNIEnv *env, jclass cls) {   // UTF-8: the game's texts may hold any character
     (void)cls; char buf[2048] = "closed\n";
     if (nxhost_ctrl_state) nxhost_ctrl_state(buf, sizeof buf);
@@ -417,6 +511,7 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_start(JNIEnv *env, jclas
     user_select_setup(env);
     ctrl_setup(env);
     exec_program_setup(env);
+    web_setup(env);
     pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, HOST_STACK);
     pthread_t t; int r = pthread_create(&t, &a, host_thread, NULL); pthread_attr_destroy(&a);
     if (r) { fprintf(stderr, "[nxlaunch] cannot start the host thread: %s\n", strerror(r)); return -3; }

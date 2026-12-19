@@ -273,6 +273,12 @@ public final class InGamePanel {
         return new Game(String.valueOf(i.getStringExtra("title_id")), String.valueOf(i.getStringExtra("name")), String.valueOf(i.getStringExtra("game")), String.valueOf(i.getStringExtra("pack")));
     }
 
+    /** Whether a launcher menu has the controller now: GameActivity keeps the web page's input off while one shows, so the page stays escapable. */
+    static boolean menusOpen(Activity a) {
+        SidePanel p = panel(a);
+        return menu != null && menu.isOpen() || p != null && p.isOpen() || one() != null;
+    }
+
     // Home: pressed or held. EAT on its press as upstream; held HOLD_MS while nothing has fired yet: the quick menu (while still down), its release then eaten
     private static boolean homeHeld;
     private static Runnable holdRun;

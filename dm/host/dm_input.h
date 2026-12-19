@@ -25,6 +25,9 @@ uint64_t dm_cheats_keys(void);
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 void dm_pad_set_player(int player, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);   // player 0..DM_PLAYERS-1 (player 1..8)
 void dm_pad_players(uint32_t mask);   // bit p: player p + 1 has a controller; player 1 always counts as connected (the keyboard, the touch gamepad, DM_KEYS)
+// A page or applet over the game holds the input (hle_web.c, the front end's dialog): the game reads nothing while held. Reason-counted: the first hold lets every held
+// button and touch go, the last release gives the reads back; holders never release one another
+void dm_input_hold(int on);
 // PEANUTS begin: the companion runtime's side of the pad (hle_hid.c, dm/peanuts): player 1's state before the gate, and the gate fill applies to what the game reads
 void dm_pad_raw(uint32_t *npad, uint64_t *buttons, int32_t axes[4]);
 // The companion's virtual pad for player 1: a source of its own, ORed with keyboard / touch (dm_input_set), so neither writes over the other
