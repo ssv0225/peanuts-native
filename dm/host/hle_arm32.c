@@ -1277,8 +1277,11 @@ typedef struct {
     uint8_t seen;
 } arm32_hle_slot_t;
 
-static arm32_hle_slot_t g_slots[ARM32_HLE_MAX_SLOTS];
-static uint32_t g_nslots = 1; // slot 0 unused
+static arm32_hle_slot_t g_slots[ARM32_HLE_MAX_SLOTS] = { [1] = { (char *)"dm.probe", NULL, NULL, 0 } };   // slot 1: the probe
+// Slot 1 is reserved for the execution probe so the translator can address it without runtime binding: ARM32_HLE_BASE + 4.
+// The translator emits a call to exactly that address for "arm32_xlate --probe <guest offset>"; the dispatcher handles it by name.
+#define ARM32_PROBE_SLOT 1u
+static uint32_t g_nslots = 2; // slot 0 unused; slot ARM32_PROBE_SLOT is the probe (named here, handled in arm32_hle_dispatch)
 static pthread_mutex_t g_slots_mu = PTHREAD_MUTEX_INITIALIZER;
 
 uint32_t arm32_hle_register(const char *name) {
@@ -1299,7 +1302,7 @@ uint32_t arm32_hle_register(const char *name) {
     } else {
         hfn = find_host_fn(name, NULL);
     }
-    g_slots[id] = (arm32_hle_slot_t){ strdup(name), b, hfn, 0 };
+    g_slots[id] = (arm32_hle_slot_t){ strdup(name), b, hfn, 0 };   // id >= 2: slot 1 is the probe
     pthread_mutex_unlock(&g_slots_mu);
     return ARM32_HLE_BASE + id * 4;
 }
@@ -1307,6 +1310,16 @@ uint32_t arm32_hle_register(const char *name) {
 void arm32_hle_dispatch(uint32_t slot, arm32_ctx_t *ctx) {
     if (slot == 0 || slot >= g_nslots) die("arm32: bad HLE slot %u", slot);
     arm32_hle_slot_t *s = &g_slots[slot];
+    // Execution probe (arm32_xlate --probe, scripts/pack_android32.py --probe): the translator substitutes this call for one guest
+    // instruction at a site reached only by a direct branch, where no observation gate can be placed. It logs the registers the
+    // site is entered with and changes nothing, so the probe is transparent to the code around it.
+    if (s->name && !strcmp(s->name, "dm.probe")) {
+        static _Atomic unsigned long n;
+        unsigned long k = atomic_fetch_add(&n, 1);
+        if (k < 32) LOG("probe: guest r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x sp=%#x", ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14], ctx->r[13]);
+        else if (k == 32) LOG("probe: 32 hits, quiet from here (dm.probe)");
+        return;
+    }
 #ifdef __ANDROID__   // PEANUTS: A32 guest-Vulkan adapter tokens before the generic bridge path
     if (s->name && s->name[0] == 'v' && s->name[1] == 'k') {
         uint32_t token = ARM32_HLE_BASE + slot * 4u;
