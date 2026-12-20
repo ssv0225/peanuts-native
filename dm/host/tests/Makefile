@@ -168,6 +168,29 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 run: $(B)/t_nro
 run: $(B)/t_pack_modules
 run: $(B)/t_game_args
+run: $(B)/t_arm32_reloc
+run: $(B)/t_arm32_xlate $(B)/arm32_xlate
+run: $(B)/t_vka_a32
+run: vka-a32-layout
+# AArch32 translator native test: the assembly file needs ELF symbol names on Android, Mach-O names on Apple
+ANDROID_TEST := $(shell [ -n "$$ANDROID_ROOT" ] && echo 1)
+ifeq ($(ANDROID_TEST),1)
+# On Android the loader also references plat_* and the A32 Vulkan host glue (stubbed in t_arm32_reloc_arm.c); gc-sections drops the unreferenced loader functions.
+ARM32_RELOC_EXTRA = -ffunction-sections -fdata-sections -Wl,--gc-sections
+# t_arm32_xlate tests CRC32 instructions with __builtin_arm_crc32*; the NDK target needs the feature enabled.
+ARM32_XLATE_EXTRA = -march=armv8-a+crc
+ARM32_ASM = $(B)/arm32_entry_elf.S
+$(B)/arm32_entry_elf.S: ../arm32_entry.S ../../../android/host/macho_asm_to_elf.py | $(B)
+	python3 ../../../android/host/macho_asm_to_elf.py ../arm32_entry.S $@
+else
+ARM32_ASM = ../arm32_entry.S
+endif
+$(B)/t_arm32_reloc: t_arm32_reloc.c t_arm32_reloc_arm.c ../loader.c ../dm.h ../hle.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format -Wno-deprecated-declarations $(ARM32_RELOC_EXTRA) -I.. $(GINC) -o $@ t_arm32_reloc.c t_arm32_reloc_arm.c
+$(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
+	$(CLANG) -O2 -Wall -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
+$(B)/t_arm32_xlate: t_arm32_xlate.c $(ARM32_ASM) ../arm32.h | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format $(ARM32_XLATE_EXTRA) -I.. -o $@ t_arm32_xlate.c $(ARM32_ASM)
 run: $(B)/t_symbols
 $(B)/t_symbols: t_symbols.c ../hle.c ../loader.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_symbols.c

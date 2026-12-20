@@ -30,3 +30,9 @@ uint32_t arm32_dup_str(const char *s) { (void)s; return 0; }
 uint32_t arm32_call(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3) { (void)fn_addr32; (void)r0; (void)r1; (void)r2; (void)r3; return 0; }
 uint32_t arm32_call6(uint32_t fn_addr32, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t s0, uint32_t s1) { (void)fn_addr32; (void)r0; (void)r1; (void)r2; (void)r3; (void)s0; (void)s1; return 0; }
 uint32_t arm32_call_ctx(arm32_ctx_t *ctx, uint32_t fn_addr32) { (void)ctx; (void)fn_addr32; return 0; }
+
+#if defined(__ANDROID__)
+// The loader's Android path asks the A32 Vulkan host glue before cross-module/HLE fallback; this test has no Vulkan adapter.
+int vka_a32_host_ensure(void) { return 0; }
+uint32_t vka_a32_host_import_token(const char *name) { (void)name; return 0; }
+#endif

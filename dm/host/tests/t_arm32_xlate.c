@@ -298,6 +298,8 @@ int main(int argc, char **argv) {
             0xE1901F9Fu, // ldrex r1, [r0]
             0xE2811005u, // add r1, r1, #5
             0xE1802F91u, // strex r2, r1, [r0]
+            0xE3520000u, // cmp r2, #0 (retry: STREX may fail spuriously after an interrupt, as ARM permits)
+            0x1AFFFFFAu, // bne back to ldrex
             0xEC543F1Eu, // mrrc p15, 1, r3, r4, c14 (CNTVCT)
             0xE12FFF1Eu, // bx lr
         };
