@@ -288,6 +288,31 @@ __attribute__((weak)) int arm32_hle_implements(const char *name) { (void)name; r
 static inline void *arm32_ptr(uint32_t addr32) {
     return (addr32 && g_guest32_base) ? (void *)(g_guest32_base + (uint64_t)addr32) : NULL;
 }
+
+// arm32_ptr (above) converts any non-zero guest offset, which is what the translator and the
+// bridges want: the guest's own faults belong to the guest and its in-range addresses are mapped
+// before they are used. Host code that takes a guest POINTER from a calling convention cannot
+// assume that. Galaxy passes an offset in the guard gap between the committed stack and the heap
+// (guest +0x2d6b5000, inside the window and below ARM32_GUEST_TOP, so a bounds test alone misses
+// it), and the host dereferenced it: SEGV_ACCERR, reported to the player as "Peanuts Native itself
+// crashed". arm32_ptr_checked fails closed instead and names the caller, so a bad argument is a
+// [RED] line with a guest-result error rather than a host crash.
+//
+// The test is against the host's own mappings, not the address bounds: the guard gaps inside the
+// window are between bounds, and only mprotect knows them.
+int arm32_range_is_mapped(uint32_t addr32, uint64_t len);
+
+/** The host address of a guest buffer a calling convention handed the host, or NULL when any byte
+ *  of [addr32, addr32+len) is not mapped; what went wrong is logged once per site. */
+static inline void *arm32_ptr_checked(uint32_t addr32, uint64_t len, const char *what) {
+    if (!addr32 || !g_guest32_base) return NULL;
+    if (!arm32_range_is_mapped(addr32, len)) {
+        extern void arm32_log_unmapped(uint32_t addr32, uint64_t len, const char *what);
+        arm32_log_unmapped(addr32, len, what);
+        return NULL;
+    }
+    return (void *)(g_guest32_base + (uint64_t)addr32);
+}
 static inline uint32_t arm32_addr(const void *host_ptr) {
     if (!host_ptr) return 0;
     uintptr_t off = (uintptr_t)host_ptr - (uintptr_t)g_guest32_base;

@@ -18,7 +18,7 @@ WEAK_HOST = -Wl,-U,_vka_swap_rb
 
 run: $(B)/t_touch_hist   # PEANUTS: hle_touch.c touch_history (a prerequisite of run; its line in the recipe below runs it)
 run: $(B)/t_guest_layout   # guest_layout.h, the alias region's size (a prerequisite of run; its line in the recipe below runs it)
-run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_opus_hw $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_cheats
+run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_opus_hw $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_pctl $(B)/t_sf $(B)/t_sf_a32 $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_cheats
 	$(B)/t_language
 	$(B)/t_heap_size
 	$(B)/t_touch
@@ -168,7 +168,7 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 run: $(B)/t_nro
 run: $(B)/t_pack_modules
 run: $(B)/t_game_args
-run: $(B)/t_arm32_reloc
+run: $(B)/t_arm32_reloc $(B)/t_arm32_guard
 run: $(B)/t_arm32_xlate $(B)/arm32_xlate
 run: $(B)/t_vka_a32
 run: vka-a32-layout
@@ -356,6 +356,18 @@ $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 $(B)/t_sf: t_sf.c ../hle_sf.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
+# AArch32 HIPC request/response path of hle_sf.c (32-bit descriptor addresses and reply special header)
+$(B)/t_sf_a32: t_sf_a32.c ../hle_sf.c ../hle.h ../dm.h ../arm32.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(if $(filter Linux,$(shell uname -s)),$(PN_ASIF) -D_GNU_SOURCE -lpthread) -I.. $(GINC) -o $@ t_sf_a32.c
+.PHONY: sf-a32
+sf-a32: $(B)/t_sf_a32
+	$(B)/t_sf_a32
+# AArch32 guest-window mapping test for dm/host/arm32_range.c (arm32_ptr_checked asks it before converting a pointer)
+$(B)/t_arm32_guard: t_arm32_guard.c ../arm32_range.c ../arm32.h | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_arm32_guard.c ../arm32_range.c
+.PHONY: arm32-guard
+arm32-guard: $(B)/t_arm32_guard
+	$(B)/t_arm32_guard
 $(B)/t_shared_font: t_shared_font.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c
 run: $(B)/t_nv

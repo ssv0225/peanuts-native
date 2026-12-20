@@ -183,6 +183,20 @@ static const char *arm32_pc_desc(uint32_t pc, uint32_t *out_off) {
     return "?";
 }
 
+// One line per distinct caller, so a guest that polls a bad buffer cannot flood the log.
+void arm32_log_unmapped(uint32_t addr32, uint64_t len, const char *what) {
+    static uint32_t seen[8];
+    static int nseen;
+    for (int i = 0; i < nseen; i++) if (seen[i] == addr32) return;
+    if (nseen < (int)(sizeof seen / sizeof seen[0])) seen[nseen++] = addr32;
+    uint32_t poff = 0, loff = 0;
+    const char *pm = arm32_pc_desc(g_arm32_ctx.r[15], &poff), *lm = arm32_pc_desc(g_arm32_ctx.r[14], &loff);
+    LOG("[RED] arm32: %s got guest %#x (%llu bytes), which is not mapped inside the guest window: "
+        "pc=%s+%#x lr=%s+%#x. Refusing the call instead of faulting the host (see the offset against the "
+        "layout's committed regions; a hole between them is the stack guard and the heap)",
+        what, addr32, (unsigned long long)len, pm, poff, lm, loff);
+}
+
 void *arm32_resolve_slow(arm32_ctx_t *ctx) {
     uint32_t pc = ctx->r[15];
     void *target = arm32_thumb_target(g_arm32_mod_dir[pc >> 16], pc);
@@ -402,12 +416,14 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         return;
     case 0x21: { // SendSyncRequest(handle [r0]) -> message is at TLR[0..0x100)
         extern Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size);
-        g[0] = sf_send_sync_request(g[0], (uint32_t *)arm32_ptr(ctx->tls32), 0x100);
+        uint32_t *msg = (uint32_t *)arm32_ptr_checked(ctx->tls32, 0x100, "SendSyncRequest message (the thread's TLR)");
+        g[0] = msg ? sf_send_sync_request(g[0], msg, 0x100) : (uint32_t)0xCC01u;   // kernel ResultInvalidCurrentMemory, as hle_svc.c returns for an unusable address
         return;
     }
     case 0x22: { // SendSyncRequestWithUserBuffer(buf [r0], size [r1], handle [r2])
         extern Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size);
-        g[0] = sf_send_sync_request(g[2], (uint32_t *)arm32_ptr(g[0]), g[1]);
+        uint32_t *buf = (uint32_t *)arm32_ptr_checked(g[0], g[1], "SendSyncRequestWithUserBuffer buffer");
+        g[0] = buf ? sf_send_sync_request(g[2], buf, g[1]) : (uint32_t)0xCC01u;   // kernel ResultInvalidCurrentMemory, as hle_svc.c returns for an unusable address
         return;
     }
     case 0x25: // GetThreadId(handle [r1]) -> r0=res, r1:r2=tid
