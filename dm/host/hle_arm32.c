@@ -432,7 +432,7 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         g[0] = (uint32_t)r[0]; g[1] = (uint32_t)r[1]; g[2] = (uint32_t)(r[1] >> 32);
         return;
     case 0x26: { // Break(reason, ptr, size)
-        uint32_t poff = 0, loff = 0, val = (g[1] && g[2] == 4) ? *(const uint32_t *)arm32_ptr(g[1]) : 0;
+        uint32_t poff = 0, loff = 0, val = (g[1] && g[2] == 4 && arm32_range_is_mapped(g[1], 4)) ? *(const uint32_t *)arm32_ptr(g[1]) : 0;
         const char *pm = arm32_pc_desc(ctx->r[15], &poff), *lm = arm32_pc_desc(ctx->r[14], &loff);
         LOG("arm32 Break at %s+%#x lr=%s+%#x r0=%#x r1=%#x(*=%#x) r2=%#x fp=%#x sp=%#x", pm, poff, lm, loff, g[0], g[1], val, g[2], g[11], g[13]);
         // Walk ARM32 stack up to next 64 KiB boundary (never cross stack top guard page)
@@ -443,6 +443,12 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         uint32_t guest_hi = bl->heap_start + bl->heap_size;
         for (uint32_t a = sp; a + 4 <= sp_lim && pos < 440; a += 4) {
             if (a < ARM32_GUEST_MIN || a >= guest_hi) break;
+            // The guest's own stacks live wherever it mapped them (per-thread stacks sit in the heap region), so the
+            // region bounds above do not keep the walk on mapped memory: Galaxy's Break from a thread whose sp sat at
+            // the top of its committed stack walked straight into the PROT_NONE guard and the host faulted while
+            // printing the abort's backtrace (SEGV_ACCERR at guest +0x2d6b5000, reported to the player as a crash).
+            // A diagnostic that cannot read a word must stop, not fault: ask the mappings before each read.
+            if (!arm32_range_is_mapped(a, 4)) break;
             uint32_t w = *(const uint32_t *)arm32_ptr(a);
             uint32_t moff = 0; const char *mn = arm32_pc_desc(w, &moff);
             if (mn && mn[0] != '?') pos += snprintf(bt + pos, sizeof bt - (size_t)pos, " [+0x%x]%s+%#x", a - sp, mn, moff);
