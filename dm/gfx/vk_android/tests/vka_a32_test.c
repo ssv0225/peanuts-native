@@ -722,6 +722,7 @@ static VkResult mock_create_graphics_pipelines(VkDevice dev, VkPipelineCache cac
     return VK_SUCCESS;
 }
 
+static VkResult mock_enumerate_instance_version(uint32_t *v) { if (v) *v = VK_API_VERSION_1_1; return VK_SUCCESS; }
 static void *mock_get_proc(void *user, vka_a32_scope scope, void *handle, const char *name) {
     (void)user;
     if (mock_alias_only) {
@@ -737,6 +738,7 @@ static void *mock_get_proc(void *user, vka_a32_scope scope, void *handle, const 
         }
         return NULL;
     }
+    if (!strcmp(name, "vkEnumerateInstanceVersion")) return (void *)mock_enumerate_instance_version;   // the loader's trampoline reads it at global scope
     if (!strcmp(name, "vkCreateInstance")) return (void *)mock_create_instance;
     if (!strcmp(name, "vkEnumeratePhysicalDevices")) return (void *)mock_enumerate_physical_devices;
     if (!strcmp(name, "vkCreateDevice")) return (void *)mock_create_device;
@@ -1765,6 +1767,14 @@ int main(void) {
     assert(mock_unmap_calls == unmap_calls_before_destroy + 1);
     assert(unmap_hook_calls == hook_calls_before_destroy + 1);
     assert(last_unmap_hook_guest32 == 0x0B0B0000u);
+
+    // A promoted KHR spelling of a core instance function goes to the core token (vka_a32.c h_vkGetInstanceProcAddr), and an
+    // unknown name stays NULL (vkEnumerateInstanceVersion's global pass-through needs a real loader, so the device run covers it).
+    // The mock cannot answer the global address lookup (the real host returns the loader's function), so here the check is that a
+    // promoted KHR spelling resolves to the same token as its core instance name and an unknown name to NULL.
+    uint32_t t_alias = lookup_gipa(inst_tok, "vkGetPhysicalDeviceMemoryPropertiesKHR");
+    assert(t_alias == lookup_gipa(inst_tok, "vkGetPhysicalDeviceMemoryProperties"));
+    assert(lookup_gipa(inst_tok, "vkNotAProcedure") == 0);
 
     uint32_t t_destroy_inst = lookup_gipa(inst_tok, "vkDestroyInstance");
     assert(t_destroy_inst);

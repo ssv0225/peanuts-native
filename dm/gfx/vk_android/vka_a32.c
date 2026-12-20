@@ -1811,6 +1811,7 @@ static const VkCopyDescriptorSet *conv_descriptor_copies(vka_a32_call *C, uint32
 // ---------- procedure table forward declarations ----------
 static vka_a32_proc *proc_find(const char *name, const char **canonical_out);
 static uint32_t token_ensure(vka_a32_state *S, vka_a32_proc *P, const char *requested_name);
+static int vkGetInstanceProcAddr_alias(vka_a32_state *S, void *inst_host, const char *name);
 static int token_bind(vka_a32_state *S, uint32_t token, vka_a32_proc *P);
 static void token_note_name(vka_a32_state *S, uint32_t token, const char *requested_name);
 
@@ -1869,6 +1870,15 @@ static int h_vkGetInstanceProcAddr(vka_a32_call *C, vka_a32_proc *P) {
     const char *canon = NULL;
     vka_a32_proc *proc = proc_find(name, &canon);
     if (!proc) {
+        // The Android loader asks its 32-bit instance for vkEnumerateInstanceVersion while creating the instance (its trampoline
+        // dereferences NULL otherwise): the host's own global entry is returned as the callable address, as VK_KHR_get_physical_device_properties2's
+        // aliases are (on Android the guest and host share AAPCS, so a driver entry runs from guest code as it is).
+        if (!inst_host && !strcmp(name, "vkEnumerateInstanceVersion") && C->S->host.get_proc) {
+            void *fn = C->S->host.get_proc(C->S->host.user, VKA_A32_SCOPE_GLOBAL, NULL, name);
+            if (fn) { ret_u32(C, (uint32_t)(uintptr_t)fn); return 1; }
+        }
+        int alias = inst_host ? vkGetInstanceProcAddr_alias(C->S, inst_host, name) : 0;
+        if (alias) { ret_u32(C, (uint32_t)alias); return 1; }
         // Unknown name: honest NULL without [RED] (games probe optional extensions).
         a32_log(C->S, 0, "vka_a32: vkGetInstanceProcAddr(%s) -> NULL (unknown)", name);
         ret_u32(C, 0); return 1;
@@ -1896,6 +1906,25 @@ static int h_vkGetInstanceProcAddr(vka_a32_call *C, vka_a32_proc *P) {
     if (!tok) a32_log(C->S, 1, "vka_a32: vkGetInstanceProcAddr(%s): token allocation failed", name);
     ret_u32(C, tok);
     return 1;
+}
+
+// A promoted VK_KHR spelling of an adapter-known core name goes to the core entry's token (the guest calls it with the core
+// signature). Only for instance scope: the host returns the core function itself, whose parameters are the core ones.
+static int vkGetInstanceProcAddr_alias(vka_a32_state *S, void *inst_host, const char *name) {
+    size_t n = strlen(name);
+    if (n < 4 || n >= 128 || strcmp(name + n - 3, "KHR")) return 0;
+    char core[128]; memcpy(core, name, n - 3); core[n - 3] = 0;
+    const char *canon = NULL;
+    vka_a32_proc *proc = proc_find(core, &canon);
+    if (!proc || !proc->fn || proc->scope != VKA_A32_SCOPE_INSTANCE) return 0;
+    if (!proc_is_adapter_owned(S, proc) && S->host.get_proc && !proc_cache_get(S, proc)) {
+        void *fn = S->host.get_proc(S->host.user, VKA_A32_SCOPE_INSTANCE, inst_host, proc->name);
+        if (!fn) return 0;
+        proc_cache_set(S, proc, fn);
+    }
+    uint32_t tok = token_ensure(S, proc, core);
+    if (!tok) return 0;
+    return (int)tok;
 }
 
 static int h_vkGetDeviceProcAddr(vka_a32_call *C, vka_a32_proc *P) {
