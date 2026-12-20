@@ -53,4 +53,4 @@ launch_param	lang8 f32:0.5 f32:1
 
 # ---- Shader split ----
 shader_groups	/data/=data /MarioSunshine/=mariosunshine /.nrr/=nrr
-shader_note	Super Mario Sunshine (Super Mario 3D All-Stars) shaders; guest Vulkan, no NVN split
+shader_note	Super Mario Sunshine (Super Mario 3D All-Stars) has no NVN shaders: its shaders are Hagi's own SPIR-V and go through guest Vulkan

@@ -131,7 +131,7 @@ class GameNotes(unittest.TestCase):
         self.assertTrue(profiles)
         for g in profiles:
             self.assertTrue((games / g / 'README.md').is_file(), f'dm/games/{g} has no README.md (its game note)')
-            if re.search(r'^program_of\t', (games / g / 'game.tsv').read_text(), re.M): continue   # a program of an application, not a game of the library: the application's row covers it
+            if re.search(r'^program_of\t', (games / g / 'game.tsv').read_text(encoding='utf-8'), re.M): continue   # a program of an application, not a game of the library: the application's row covers it
             self.assertIn((g, g), rows, f'dm/games/{g} has no row in the games table of dm/games/README.md')
         for g, _ in rows:
             if dropped.dropped_title(g): continue   # PEANUTS: upstream's table keeps its Switch 2 rows; Peanuts does not carry those profiles
@@ -241,6 +241,7 @@ BESIDE = {
     'android/app/src/main/java/dev/peanuts/settings/HOOKS.md': 'notes on the code beside them',
     'android/app/src/main/java/dev/peanuts/ui/HOOKS.md': 'notes on the code beside them',
     'dm/peanuts/import/HOOKS.md': 'notes on the code beside them',
+    'docs/guides/experimental-games.md': 'the experimental games page the wiki and the release notes point at, kept at its published path',
     'dm/peanuts/rt/PORT.md': "the companion runtime port's notes, beside its code",
     'dm/gfx/nvn_metal_mapping.md': "the Metal backend's notes, beside its code",
 }

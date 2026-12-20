@@ -1252,11 +1252,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 ### Super Mario 3D All-Stars: Super Mario Sunshine
 
-[Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md), `010049900F546002`, [patches.py](../../dm/games/010049900F546002/patches.py).
+[Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md), `010049900F546002`, [patches.tsv](../../dm/games/010049900F546002/patches.tsv), [patches.py](../../dm/games/010049900F546002/patches.py).
 
 - **`build` → `game`**, memory, kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game, checked: the final build 1.1.4 (the only build the profile packs): Hagi coroutine stack region 1 GB -> 64 MB. A size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot
 
-- **1.1.4 `main`** `b21e3733…` ([patches.py:7](../../dm/games/010049900F546002/patches.py#L7))
+- **1.1.4 `main`** `b21e3733…` ([patches.tsv:8](../../dm/games/010049900F546002/patches.tsv#L8))
   - cut `+0x151214`: coroutine stack region size: orr w2,wzr,#0x40000000 -> mov w2,#0x4000000 (1 GB -> 64 MB)
   - cut `+0x151398`: coroutine stack region size, the other start path: 1 GB -> 64 MB
 

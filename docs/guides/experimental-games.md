@@ -1,11 +1,11 @@
 # Experimental games
 
 Experimental games start, but they are little tested and have known problems; some are not playable yet. Reports and help are welcome.
-Back to the [guides](README.md).
+Back to the [player pages](../../peanuts-docs/players/README.md).
 
 ## The Legend of Zelda: Ocarina of Time (`0400486024DEC000`)
 
-- **Driver:** the phone's own Qualcomm driver (System) or Turnip ([GPU drivers](gpu-drivers.md)). On Qualcomm's driver the game page recommends
+- **Driver:** the phone's own Qualcomm driver (System) or Turnip ([GPU drivers](../../peanuts-docs/players/faq/gpu-drivers.md)). On Qualcomm's driver the game page recommends
   the system driver, the Performance preset and Full vegetation off: tap **Recommended** at the top of its ⋯ page.
 - **Version:** only version 2.0 is tested. Other versions get a warning, and you can still try them.
 - **State:** plays. The foliage is drawn on every driver.
@@ -20,7 +20,7 @@ Back to the [guides](README.md).
 
 - **State:** plays. On the author's phone it ran a whole tournament (about 16 minutes) at 60 fps on a Turnip driver.
 - **First Prepare:** long. The game has 35,045 shaders; the archive unpack runs as native code on the phone, so the shader split takes minutes, but the translation still takes a while. Keep the phone charged and let it finish.
-- **Known problems:** on Qualcomm's own driver the GPU stalls for about a quarter of a second at times and the player intros show dark patches. A Turnip driver is the way to go ([GPU drivers](gpu-drivers.md)).
+- **Known problems:** on Qualcomm's own driver the GPU stalls for about a quarter of a second at times and the player intros show dark patches. A Turnip driver is the way to go ([GPU drivers](../../peanuts-docs/players/faq/gpu-drivers.md)).
 - Details for contributors: [its game note](../../dm/games/0400D4201C6EA000/README.md).
 
 ## Super Mario Bros. Wonder - Nintendo Switch 2 Edition (`040015100B514001`)
@@ -37,13 +37,13 @@ Back to the [guides](README.md).
 
 ## How to help
 
-- **Play and report.** Open an issue ([Troubleshooting](troubleshooting.md#opening-an-issue)) with the log (**Share
+- **Play and report.** Open an issue ([Troubleshooting](../../peanuts-docs/players/troubleshooting/README.md#opening-an-issue)) with the log (**Share
   log**), your phone model and the GPU driver you used, and where in the game it happened.
 - **Reference screenshots.** A screenshot from the console of the same place, next to one from the phone, shows what
   is wrong in the picture.
 - **Try the other driver** when something looks wrong, and say whether it changes.
 - **Code.** Pull requests are welcome. Each game's note says what is known and what is open; the
-  [games table](../../dm/games/README.md#games) lists them all, and [docs/agents](../agents/README.md) explains how to
+  [games table](../../dm/games/README.md#games) lists them all, and [agent guides](../../peanuts-docs/agents/README.md) explains how to
   debug a game. Issues marked
   [help wanted](https://git.eden-emu.dev/moceure/BananaNative/issues?state=open&labels=help+wanted) are a
   good start.
