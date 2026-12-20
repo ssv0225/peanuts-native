@@ -1,5 +1,5 @@
-# Provisional AArch32 architecture-prototype profile for program 3 of Super Mario 3D All-Stars (Super Mario Galaxy).
-# Identity, builds, module list and memory are measured; no playable status, catalog row or readiness claim.
+# AArch32 profile for program 3 of Super Mario 3D All-Stars (Super Mario Galaxy).
+# Boots and is playable on an AYN Thor with Turnip; README.md records the intermittent relaunch-cutscene stall and the town-square audio dropouts.
 # The modules are 32-bit ARM (AArch32) ELF images and need the dedicated AOT AArch32 path; ordinary Android packing refuses them.
 
 # ---- Identity ----

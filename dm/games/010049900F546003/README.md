@@ -1,10 +1,10 @@
 # Super Mario Galaxy (`010049900F546003`)
 
-<!-- PEANUTS: provisional AArch32 architecture-prototype profile; not playable or supported yet. -->
+<!-- PEANUTS: AArch32 profile; boots and is playable on an AYN Thor with Turnip, with a known relaunch stall and town-square audio dropouts. -->
 
 Program 3 of Super Mario 3D All-Stars (`010049900F546000`), update 1.1.4 (v393216). The program is AArch32 (32-bit ARM): `main.npdm` metadata flags `0x002c0004` have bit 0 clear, so the 64-bit instruction flag is unset, and all modules are ELF32 NSO images (`MOD0` dynamic tables with ELF32 `REL` relocations: `ABS32`, `GLOB_DAT`, `RELATIVE` and `JUMP_SLOT`; no `DT_RELA`, no ELF64 modules, no Thumb code measured).
 
-**Status: unsupported AArch32 architecture prototype. Not playable, not supported, no catalog entry and no readiness claim.** The profile records measured identity, modules, build IDs, code census, memory measurements and provisional bounds. It does not claim that startup, rendering, audio, input or gameplay works. No Thor or device run has been made; device validation is paused. The checks so far are the central Android host build, local Python tests and synthetic host tests.
+**Status: boots and is playable on an AYN Thor with Turnip through the dedicated AArch32 path.** `nnMain` reaches Hagi's engine initialisation, creates the Vulkan instance, device, surface and swapchain through the AArch32 guest-Vulkan adapter, submits and presents, and reaches gameplay with input. A relaunch can stall intermittently during the second cutscene, and audio drops out in the town square but is present in space; both are recorded under [Remaining issues](#remaining-issues). The profile also records measured identity, modules, build IDs, code census and memory bounds.
 
 ## Profile and modules
 
@@ -82,7 +82,7 @@ Measured image spans, rounded to 64 KiB per module, total `0x1a5d0000` (about 42
 
 The heap has about 75 MiB of headroom over `app_pool - image` with the profile's provisional `app_pool 0xCD500000`. In the legacy layout the heap also ends at the mirror region (`0x30000000..0xfb000000`, `0xcb000000`); the dynamic layout fails if the heap would start at or above the mirror. The host-blob mirror allocates from the layout's mirror range with 4 KiB alignment and overflow-safe bounds checks, and fails loudly if the region is unavailable or exhausted. The layout check passed non-overlap and bounds checks for small, measured and large module spans. TLS, AUX, stack and alias sizes are fixed; larger AArch32 module sets shrink the heap, and runtime-mapped AArch32 NROs would need a layout pre-scan or module slack (open). The profile's `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000` and `sys_resource 0` remain provisional bounds.
 
-AOT translation (`dm/tools/arm32_xlate.c`) produces `.bin`, `.tr.bin`, `.tr.idx` and `.fixups.tsv` per module. `.tr.idx` carries the `AR32` version 1 header, dense per-word text offsets and optional sorted Thumb `(pc|1, offset)` pairs. Host modules are mapped read-write at 64 KiB-aligned guest bases; translated AArch64 code lives in separate host executable memory with a 16 KiB read-only meta page at `tr_base - 0x4000` holding the guest base. Thumb interworking is implemented even though no Thumb code was measured here, and Thumb fallback traps carry the original Thumb instruction PC rather than a biased block offset. The survey translated one real `main` function at `main+0x45fd1c` (488 bytes, 122 ARM instructions) to 16,384 bytes of AArch64 with 122 lowered and 0 fallback, producing a 504-byte `.tr.idx`; no device execution of it has been run.
+AOT translation (`dm/tools/arm32_xlate.c`) produces `.bin`, `.tr.bin`, `.tr.idx` and `.fixups.tsv` per module. `.tr.idx` carries the `AR32` version 1 header, dense per-word text offsets and optional sorted Thumb `(pc|1, offset)` pairs. Host modules are mapped read-write at 64 KiB-aligned guest bases; translated AArch64 code lives in separate host executable memory with a 16 KiB read-only meta page at `tr_base - 0x4000` holding the guest base. Thumb interworking is implemented even though no Thumb code was measured here, and Thumb fallback traps carry the original Thumb instruction PC rather than a biased block offset. The survey translated one real `main` function at `main+0x45fd1c` (488 bytes, 122 ARM instructions) to 16,384 bytes of AArch64 with 122 lowered and 0 fallback, producing a 504-byte `.tr.idx`. The full modules now run translated on the device.
 
 ## Host bridges and loader
 
@@ -96,14 +96,14 @@ The host has AArch32 adaptations for module mapping, relocation, layout, crash a
 - The generic marshaller in `hle_arm32.c` validates signature format and return type, bounds its integer and floating-point argument arrays, and stops before invocation on argument shapes its call prototypes cannot carry (`nf > 4`, or mixed `nf > 0 && ni > 4`); all 1,890 current bridge signatures pass that scan.
 - Audio layout adaptations: `hle_audio.c` verifies from the program 3 AArch32 SDK that `nn::audio::AudioOutBuffer` is 0x28 bytes with the same field offsets as A64 (`next` at `+0x00`, 32-bit data pointer at `+0x08`, `buffer_size` at `+0x10`, `data_size` at `+0x18`, 32-bit `data_offset` at `+0x20` followed by 4 bytes of padding). The A32 path writes 32-bit low words plus zero high words for pointer, capacity and size, writes only the 4-byte `data_offset` and never touches the padding; A64 is unchanged. `hle_audren.c` verifies the A32 `AudioRenderSystem` update lock as `nn::os::MutexType` at `+0x124` through the ARM `Update` prologue and PLT GOT slot (`LockMutex` or `SdkMutexType::Lock`), and the `AudioRendererImpl` to `AudioRenderSystem` offset as `+0x30` from the ARM `add` immediate before the first branch; if either probe cannot prove the offset it logs `[RED]` and returns failure without reading A64 offsets. A32 Span `AudioRenderSystem` layout is not verified and fails closed with `[RED]` and `RES_FAIL`; A32 `size_t` `j`-mangled SDK names use the `gsym_a32` fallback.
 - Remaining AArch32 bridge gaps measured on program 3: `nn::fs::MountHost` (imported by `subsdk4`) has no HLE or bridge entry; the SDK A32 implementation would make an `fsp-srv` service call that `hle_sf.c` does not serve. `nn::audio::GetAudioOutPlayedSampleCount` (imported by `subsdk0`) has no HLE; the SDK A32 path looks up its AudioOut in an SDK registry the host `OpenDefaultAudioOut` does not populate, so a call would likely dereference invalid guest memory. `nvnBootstrapLoaderInternal` (imported by `subsdk3`) has no bridge or implementation (likely dead on the guest Vulkan path, unproven). Shared built-in font functions (`nn::pl`) write A64 host pointers and struct layouts and are not AArch32-safe; program 3 does not import `nn::pl`, and the shared-font address queries it does import are wrapped through the dedicated mirror region. `hle_table.c` `swhle` entries are not scanned by the bridge generator, though program 3's `sdk` defines its libc time symbols; template touch bridges exist for `<1>` and `<16>` only, which covers this program's imports. The bridge generator skips the in-process audio renderer's `HLE_FORCE` hooks for A32 (`SKIP_FORCE`, because they call 64-bit `guest_sym` symbols); `hle_audren.c` has A32 aliases and probes, but enabling those forced hooks would need generator and A32 mangled hook names beyond the current table.
-- These bridges and host fixes are checked by compilation, the local Python tests (`test_gen_arm32_bridges.py`, `test_host_headers.py`, `test_arm32_thumb.py`, `test_nso_syms.py`) and source audit; no device log exists.
+- These bridges and host fixes are checked by compilation, the local Python tests (`test_gen_arm32_bridges.py`, `test_host_headers.py`, `test_arm32_thumb.py`, `test_nso_syms.py`) and source audit, and by the device runs listed under [Remaining issues](#remaining-issues).
 
 ## SVC, HIPC and thread adaptations
 
 - **SVC memory and info queries:** `hle_svc.c` reports AArch32 `QueryMemory` regions in the guest layout: modules through `module_of`/`query_module_memory`, TLS (`0x0C` ThreadLocal), AUX (`5` Heap, including the `I_UserExcAddr` page), the committed 4 MiB main stack (`0xB` Stack) with the rest of the 256 MiB stack region free, the HLE window (`1` Reserved, permission 0), mapped `MapMemory`/`MapPhysicalMemory`/alias/heap pages, and A32 free spans bounded by layout regions (`arm32_free_span`). Address 0 is treated as the start of the guest window, and `hle_arm32.c` converts `MemoryInfo.base` from a host pointer to a 32-bit guest offset. `GetInfo` converts address-valued types (2 alias, 4 heap, 12 ASLR, 14 stack, 20 user exception) to 32-bit guest addresses; type 19 (`I_InitProcIdRange`) returns 0 and type 20 (`I_UserExcAddr`) allocates a page in the AUX pool. `GetInfo` stack region address/size report the 256 MiB stack layout, matching Horizon region semantics, while `QueryMemory` reports the committed 4 MiB stack and free runs in the rest. The dedicated mirror region is not yet classified by `arm32_free_span` (open).
 - **HIPC descriptors and replies:** `hle_sf.c` verifies from the program 3 AArch32 SDK that the HIPC header, special header, descriptor sizes, data words and receive-list order are identical to A64, with 32-bit descriptor addresses in the address word and A64 high-address fields zero. Request parsing maps X, A/B and receive-list addresses through `sf_a32_ptr`; replies write copied and moved handles independently at `+0x0c`/`+0x10` with both counts, set the data-word count for the handle words, and align the CMIF part to the next 16-byte boundary (`+0x10` for zero or one handle, `+0x20` for two). Raw `sf_req.in` bytes remain in guest format; services that interpret pointers inside raw CMIF payloads must handle 32-bit guest addresses themselves.
 - **Threads and pause/context:** `dm.h` `dm_arm32_tr_lookup` reverse-maps a host PC in translated AArch32 code (ARM words and sorted Thumb entries) to its guest `.text` PC, and `hle_thread.c` `guest_code_pc` recognizes AArch64 module PCs, companion helper ranges and AArch32 translated PCs for pause and preemption. AArch32 signal capture maps guest `r0` to `r12`, SP/LR/PC, CPSR (NZCV, Q/GE, user mode and Thumb state), `d0` to `d31` from `q0` to `q15`, FPSCR and TPIDRURW; `ThreadContext` uses the 0x158-byte AArch32 layout. `GetThreadContext3` converts its 32-bit guest output pointer, returns `R_BAD_STATE` when no exact AArch32 context exists, and returns `0xCC01` for a null pointer. `svc_thread` wraps the SVCs handled by `svc_thread_impl` with `arm32_svc_enter`/`arm32_svc_leave` to capture entry context, acknowledge a pending pause and wait at SVC exit while paused; `dm_guest_stopped_in` handles 32-bit contexts and stack words.
-- **Checks:** `t_sf_a32` (44 checks) and `t_sf` (16 checks) pass; `t_sf_a32` is wired into `dm/host/tests/Makefile` (`run` and `sf-a32`). The existing A64 tests `t_peanuts_stopworld` and `t_pause_native_wait` pass. A synthetic AArch32 thread test checked reverse mapping, signal and SVC capture, the 0x158-byte context and the 0x33 pointer conversion; no real-code or device run exists.
+- **Checks:** `t_sf_a32` (44 checks) and `t_sf` (16 checks) pass; `t_sf_a32` is wired into `dm/host/tests/Makefile` (`run` and `sf-a32`). The existing A64 tests `t_peanuts_stopworld` and `t_pause_native_wait` pass. A synthetic AArch32 thread test checked reverse mapping, signal and SVC capture, the 0x158-byte context and the 0x33 pointer conversion. Reverse mapping, pause and context capture also run in the device sessions.
 
 ## Guest Vulkan adapter
 
@@ -131,7 +131,7 @@ Adapter limits and open decisions: enabling Galaxy requires a `guest_vulkan` row
 - It derives each module's build ID from its NSO header (`NSO0` bytes `0x40..0x4f`) and writes those IDs in `pack.tsv`; it does not compare them with the profile's `build` rows.
 - It writes per module `.bin`, `.tr.bin`, `.tr.idx`, `.fixups.tsv` and `.android.key` (`sha256(original ExeFS module) + " arch32"`), copies `game.tsv`, and writes `pack.tsv` with `format 1`, `target android`, `arch 32`, `title_id`, `name`, `version`, `modules`, one `build` row per module, the `romfs` path, `program 3`, `application`, `romfs_program` rows for application RomFS (`program 0`) and program 3 RomFS as paths relative to the folder holding the `.nup`, and a `packer` row (repository commit, with `+dirty` if the tree has changes).
 - A pack from the collection `.nup` is 37 files (216 MB): five artifacts for each of the seven modules (35 total), plus `pack.tsv` and `game.tsv`. The temporary `.a32-src-*` folder is removed after packing, and no generated game data goes into the repository.
-- The pack has not been installed or run on a device, and launcher pack-install and run validation has not been done. Its `arch32` key contract matches `PackCheck.codeNow`'s `arch 32` path in the launcher code. Ordinary `scripts/pack_android.py` refuses AArch32 programs on the NPDM flag check.
+- The pack is built by `scripts/pack_android32.py`, installed by the launcher and run on the device; its `arch32` key contract matches `PackCheck.codeNow`'s `arch 32` path in the launcher code. Ordinary `scripts/pack_android.py` refuses AArch32 programs on the NPDM flag check.
 
 ## Found on this game
 
@@ -144,38 +144,34 @@ Adapter limits and open decisions: enabling Galaxy requires a `guest_vulkan` row
 - [AArch32 audio layouts must be verified from the AArch32 SDK](../../../docs/reference/arm.md#aarch32-audio-layouts-must-be-verified-from-the-aarch32-sdk) (`AudioOutBuffer` fields and renderer probes, fail-closed Span).
 - [AArch32 guest Vulkan needs the ILP32 adapter and the profile's guest_vulkan row](../../../docs/reference/arm.md#aarch32-guest-vulkan-needs-the-ilp32-adapter-and-the-profiles-guest_vulkan-row) (99 imports, mapped-memory broker, handle lifecycles and gating).
 
-## Open
+## Remaining issues
 
-- Enable and measure guest Vulkan on this profile: `guest_vulkan` row absent, adapter disabled by default, `subsdk4` boundary decision, uncovered pNext chains (pipeline creation feedback, render-pass multiview/input-attachment aspect, tessellation domain origin, extension pipeline state), extension procedures beyond the covered 99 import names, and mapped-memory synthetic address capacity of about 51 MiB in the small layout and 63 MiB in the large layout (a dedicated guest range would be needed for more).
-- Resolve the remaining program 3 service gaps before any runtime claim: `nn::fs::MountHost` (`fsp-srv` service not served), `nn::audio::GetAudioOutPlayedSampleCount` (no A32 AudioOut registry HLE), `nvnBootstrapLoaderInternal` (no bridge or implementation; likely dead on guest Vulkan, unproven), `hle_table.c` `swhle` bridge coverage, template touch bridges for sizes other than `<1>`/`<16>`, `nn::pl` A32 layout safety (not imported by this program), and the A32 audio renderer hooks skipped by the bridge generator.
-- A32 audio gaps: `AudioRenderSystem` Span layout is not verified and fails closed; `GetAudioOutPlayedSampleCount` has no HLE; the in-process renderer `HLE_FORCE` hooks are not generated for A32.
-- A32 SVC and thread limits: `QueryMemory`/`arm32_free_span` does not yet classify the dedicated mirror region as mapped read-write; SVC pause coverage is limited to the SVCs wrapped by `svc_thread_impl` (memory SVCs, `nn::sf` IPC `0x21`/`0x22` dispatched by `arm32_svc_dispatch`, and `Break` run as host code and a pause re-signals until return to translated code); native HLE waits without big-stack context are not reported paused; `ThreadContext.fpexc` is reported as 0; a mid-block pause can catch a multi-instruction guest instruction between host instructions (resumption is safe, exact boundaries would need translator landing pads or single-step).
-- Determine Hagi runtime code-generation behavior (`JitFastPath`, `Patch`) and where the absent `data/boot/boot.elf` and Wii disc image come from.
-- Add layout slack or a pre-scan for runtime-mapped AArch32 NROs; keep BSS sparse and lazily committed and budget committed memory.
-- Test and real-code gate: the synthetic tests and central host build are local checks only; no real game code has executed these A32 paths and no Thor or device validation on the system driver and Turnip has been made (validation is paused). Launcher pack-install and run validation also has not been done.
-
-## Bring-up on the Thor (AArch32 prototype)
-
-Current state, measured on the test app `dev.nxnative.android.mario3d`:
-
-- The collection `.nup` plays in place: the pack's `romfs_program` rows of a `.nup` game resolve to `<the
-  .nup>:program/3/update/393216/romfs`, the host mounts it (`fs NUP ...: 2408 entries`) and
-  `Pack.playableIdOf` gives the card program 3's ID (`Pack.programIdOf` reads each package's `main.npdm`).
-  No extracted RomFS is needed on the phone.
-- `nnMain` runs: the heap layout (address space type 2, `addr_space 2`), the save mount, `nvn::InitializeGraphics`,
-  HID and `oe::SetFocusHandlingMode` all pass; the 32 SVCs inside `nnMain` return without a `[RED]` line.
-- The game then aborts in its own startup: `nnMain` (`main+0x459aa8`) runs Hagi's application `main`
-  object (`main+0x67779c` `blx r2`), which reaches `main+0x67ca98`, a no-argument SDK error veneer that
-  traps with `nn::Result` `0x097b2ad1` (module 209, the SDK's own). The frame chain at the trap (the
-  host prints it, `arm32_dump_guest`) is `0x67ca9c -> 0x67b8c4 -> 0x486c38 -> 0x6777a0 -> 0x67a608 ->
-  0x459aa8 -> sdk+0xdac48`.
-- The application's init aborts there, which is why not one file under `data/` is opened yet. The cause
-  is open: the veneer's slot at `main+0x4838c8` still holds its own instruction, so its value is stale,
-  and `main+0x67ca7c` takes the veneer branch when its own call returns 0 (Ghidra on
-  `main+0x67ca48`/`main+0x4838c8` is the next step).
-- Not started: host serving of the AArch32 imports from `sdk.bin` (the host's own bridges cover `sdk`'s
-  imports, so a service reached through a null object fails in the SDK's own bookkeeping first), the
-  `nn::diag::Log()` sink, and the shader library (`[RED] vk: no shader library ... nothing is drawn`).
+- **Relaunch stall.** A launch that reaches gameplay can, on a later launch, stop during the second cutscene. The guest does
+  not fault: its frame pacer polls `SleepThread(100 ns)` at `main+0x4a75b0` while RomFS reads and audio continue, and the
+  run has been observed to recover. Which condition the pacer waits on is not yet known.
+- **Town-square audio dropouts.** Audio drops in the town square and is continuous in space. The trigger and the audio path
+  affected are not yet known.
+- Guest Vulkan limits: uncovered `pNext` chains (pipeline creation feedback, render-pass multiview and input-attachment
+  aspect, tessellation domain origin, extension pipeline state), extension procedures beyond the covered 99 import names, and
+  a mapped-memory synthetic address capacity of about 51 MiB in the small layout and 63 MiB in the large layout (a dedicated
+  guest range would be needed for more).
+- A32 service gaps not exercised by this program's play path: `nn::fs::MountHost` (`fsp-srv` not served),
+  `nn::audio::GetAudioOutPlayedSampleCount` (no A32 AudioOut registry HLE), `nvnBootstrapLoaderInternal` (no bridge; likely
+  dead under guest Vulkan, unproven), `hle_table.c` `swhle` bridge coverage, template touch bridges for sizes other than
+  `<1>`/`<16>` and the A32 audio renderer hooks the bridge generator skips.
+- A32 audio: the `AudioRenderSystem` Span layout is not verified and fails closed, and the in-process renderer `HLE_FORCE`
+  hooks are not generated for A32.
+- A32 SVC and thread limits: `QueryMemory`/`arm32_free_span` does not classify the dedicated mirror region as mapped
+  read-write; SVC pause coverage is limited to the SVCs wrapped by `svc_thread_impl` (memory SVCs, `nn::sf` IPC `0x21`/`0x22`
+  dispatched by `arm32_svc_dispatch`, and `Break` run as host code, where a pause re-signals until return to translated
+  code); native HLE waits without big-stack context are not reported paused; `ThreadContext.fpexc` is reported as 0; a
+  mid-block pause can catch a multi-instruction guest instruction between host instructions (resumption is safe, exact
+  boundaries would need translator landing pads or single-step).
+- AArch32 AES rounds are translated and checked byte for byte against the ARM operation order; `AESD` is checked for
+  translation and operand selection only.
+- Layout: add slack or a pre-scan for runtime-mapped AArch32 NROs, keep BSS sparse and lazily committed, and budget
+  committed memory.
+- Device validation covers an AYN Thor with Turnip. The system driver has not been validated.
 
 ## Upstream: Galaxy's startup assert and the guest Vulkan gate
 
@@ -189,27 +185,28 @@ The fix is the `guest_vulkan` gate: the game's own `vk*` code goes to the phone'
 like a Switch's (upstream #1290, #2818; profiles #2181/#2822). Nightly changes were also needed (pipeline
 database, short sleeps, `InitializeTouchScreen(int, int)`, `vi::SetLayerCrop` crop).
 
-For the collection build (`010049900F546003`, program 3, main `1f1cb275438e7b0fc6bb2b3ccc7edc77`) this
-profile has no `guest_vulkan` row, so `vka_a32_host.c` logs `arm32 guest Vulkan: disabled` and the game's
-`vk*` imports stay on the generic path. The abort here (`nnMain` -> Hagi application `main` -> `main+0x67ca98`)
-is therefore the expected first-Vulkan failure of a Hagi build without the gate, not a missing SFC service:
-`main+0x67ca84` builds the failure as `0x8000000 | (209 << 21) | 0x7b2ad1` (module 209, `0x7b2ad1`).
+For the collection build (`010049900F546003`, program 3, main `1f1cb275438e7b0fc6bb2b3ccc7edc77`) the profile
+sets `guest_vulkan 1f1cb275438e7b0fc6bb2b3ccc7edc77` (the launcher's `vulkan:<build>` input and
+`Pack.embeddedShaders` accept it), so the game's own `vk*` code goes to the phone's driver through
+`dm/gfx/vk_android/vka_guest.c` and the AArch32 adapter. Without that row `vka_a32_host.c` logs
+`arm32 guest Vulkan: disabled`, the `vk*` imports stay on the generic path, and startup aborts at
+`main+0x67ca98` with `0x8000000 | (209 << 21) | 0x7b2ad1` (the first-Vulkan failure of a Hagi build without
+the gate, not a missing SFC service).
 
-Set: `game.tsv` now has `guest_vulkan 1f1cb275438e7b0fc6bb2b3ccc7edc77` (the launcher's `vulkan:<build>`
-input and `Pack.embeddedShaders` accept it). Runs on the Thor with the gate:
+Measured with the gate:
 
 - The AArch32 adapter is enabled (`arm32 guest Vulkan: AArch32 adapter enabled`), the loader opens, the
   guest's `vkCreateInstance` asks for `VK_LAYER_NN_vi_swapchain` (dropped: the host maps VI surfaces
   itself) and gets `VK_SUCCESS`, and the instance's functions resolve.
-- `vkGetInstanceProcAddr(global) vkEnumerateInstanceVersion` first reached the Android loader's trampoline
-  as NULL and the loader dereferenced it (`libvulkan.so+0x1f11c`); the adapter now answers that name with
-  the host's global entry (`vka_a32.c`, h_vkGetInstanceProcAddr), as the KHR aliases of core instance
-  functions already went to their core token.
-## Android bring-up (AArch32): booted
+- Global lookup of `vkEnumerateInstanceVersion` returns a guest-callable adapter token. Its handler calls the
+  host entry, writes the API version to the guest's 32-bit output word and returns `VK_SUCCESS`; no host
+  function pointer is exposed to the AArch32 guest. A promoted KHR spelling of a core instance function goes
+  to the core token.
+## Android validation (AArch32)
 
-**Status: boots and is playable on the Thor** (Turnip). `nnMain` reaches Hagi's engine init, creates the
-Vulkan instance, device, surface and swapchain through the AArch32 guest-Vulkan adapter, submits, and
-presents; the title reaches play.
+On an AYN Thor with Turnip, `nnMain` reaches Hagi's engine initialisation, creates the Vulkan instance,
+device, surface and swapchain through the AArch32 guest-Vulkan adapter, submits and presents, and the title
+reaches playable gameplay. The issues found so far are under [Remaining issues](#remaining-issues).
 
 `main` is 32-bit: its NPDM flags word (offset `0xC`) is `0x2c0004`, bit 0 clear. Sunshine
 (`010049900F546002`) in the same cartridge is AArch64 (`0x2c0017`, bit 0 set) and its profile therefore uses
