@@ -83,7 +83,7 @@ def main():
     ap.add_argument('--version', type=int, help='the update version (default: newest)')
     ap.add_argument('--out', type=Path, help='pack folder (default: <title>-work/android-pack32)')
     ap.add_argument('--xlate', type=Path, help='arm32_xlate binary (default: dm/tools/arm32_xlate)')
-    ap.add_argument('--probe', help='guest .text offset of main at which to log the registers (arm32_xlate --probe, host "dm.probe"); main only')
+    ap.add_argument('--probe', help='guest .text offset of main at which to log the registers, or several separated by commas (arm32_xlate --probe, host "dm.probe"); main only')
     a = ap.parse_args()
     folder = a.game.resolve()
     try:

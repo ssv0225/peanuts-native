@@ -1359,8 +1359,14 @@ void arm32_hle_dispatch(uint32_t slot, arm32_ctx_t *ctx) {
     if (s->name && !strcmp(s->name, "dm.probe")) {
         static _Atomic unsigned long n;
         unsigned long k = atomic_fetch_add(&n, 1);
-        if (k < 32) LOG("probe: guest r0=%#x r1=%#x r2=%#x r3=%#x lr=%#x sp=%#x", ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[14], ctx->r[13]);
-        else if (k == 32) LOG("probe: 32 hits, quiet from here (dm.probe)");
+        // lr holds the probed guest pc (the translator loads it there before the call) and the site's own lr is parked in the
+        // context's probe scratch slot, so a run reads as a sequence: which probe site was reached, with what registers, and from
+        // which real caller. That is what names a decision point when several are instrumented at once.
+        uint32_t poff = 0, loff = 0;
+        const char *pm = arm32_pc_desc(ctx->r[14], &poff), *lm = arm32_pc_desc(ctx->pad0[0], &loff);
+        if (k < 64) LOG("probe: site %s+%#x from lr=%s+%#x r0=%#x r1=%#x r2=%#x r3=%#x sp=%#x",
+                        pm, poff, lm, loff, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[13]);
+        else if (k == 64) LOG("probe: 64 hits, quiet from here (dm.probe)");
         return;
     }
 #ifdef __ANDROID__   // PEANUTS: A32 guest-Vulkan adapter tokens before the generic bridge path

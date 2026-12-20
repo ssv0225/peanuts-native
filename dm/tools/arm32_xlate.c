@@ -2320,11 +2320,16 @@ static uint32_t level5_interval(const uint8_t *text, uint32_t size) {
     return site;
 }
 
-// Probe site (--probe): one guest instruction address at which a call to the host's "dm.probe" HLE slot is emitted before the
-// original instruction. For a guest path reached only by a direct branch, where an observation gate cannot be placed, this logs the
-// registers a site is entered with and changes no guest state (the probe returns 0 and touches nothing).
-static uint32_t g_probe_addr;
-static int g_probe_set;
+// Probe sites (--probe): guest instruction addresses at each of which a call to the host's "dm.probe" HLE slot is emitted before
+// the original instruction. For a guest path reached only by a direct branch, where an observation gate cannot be placed, this logs
+// the registers a site is entered with and changes no guest state (the probe returns 0 and touches nothing). More than one site lets
+// a single pack answer "which of these ran, and in what order" without rebuilding between runs.
+static uint32_t g_probe_addr[8];
+static int g_probe_n;
+static int probe_hit(uint32_t off) {
+    for (int i = 0; i < g_probe_n; i++) if (g_probe_addr[i] == off) return 1;
+    return 0;
+}
 static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, const char *tr_path, const char *idx_path,
                           uint32_t interval_site, uint32_t timing_page,
                           uint32_t *out_tr_size, uint32_t *out_lowered, uint32_t *out_fb) {
@@ -2341,7 +2346,7 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
         e.cur_off = i * 4;
         e.insn_pc = i * 4;
         tr_off[i] = (uint32_t)(e.len * 4);
-        if (g_probe_set && e.cur_off == g_probe_addr) {
+        if (probe_hit(e.cur_off)) {
             // Call the host probe as guest code calls an HLE slot, but keep the guest's own lr: the trampoline returns through
             // lr, so the original is stashed in the context's probe scratch slot (ARM32_CTX_PROBE_LR_OFF, pad0[0]) and reloaded. The probed instruction is
             // then emitted normally, so the probe observes the site and the guest still executes it.
@@ -2413,19 +2418,35 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
 int main(int argc, char **argv) {
     int thumb = argc > 1 && !strcmp(argv[argc - 1], "--thumb");
     if (thumb) argc--;
-    // --probe <guest .text offset>: log the registers at one guest instruction (see g_probe_addr). The numeric syntax, the
-    // 32-bit range and the instruction alignment are validated here, so a malformed or truncated value fails the pack.
+    // --probe <guest .text offset>[,...]: log the registers at up to eight guest instructions (see g_probe_addr). The numeric
+    // syntax, the 32-bit range and the instruction alignment are validated here, so a malformed or truncated value fails the pack.
     if (argc >= 4 && !strcmp(argv[argc - 2], "--probe")) {
-        const char *v = argv[argc - 1];
-        char *end = NULL;
-        errno = 0;
-        unsigned long off = strtoul(v, &end, 0);
-        if (errno || end == v || *end || off > 0xFFFFFFFFul || (off & 3u)) {
-            fprintf(stderr, "arm32_xlate: --probe takes a 4-byte aligned guest .text offset, got '%s'\n", v);
+        char list[512];
+        snprintf(list, sizeof list, "%s", argv[argc - 1]);
+        // An empty element ("0x10,,0x20") or a trailing comma is a typo: strtok would skip it silently and the pack would probe
+        // fewer sites than asked, so the list is split here and every element must be a number.
+        char *v = list;
+        if (*v == ',' || *v == '\0' || strstr(v, ",,") || v[strlen(v) - 1] == ',') {
+            fprintf(stderr, "arm32_xlate: --probe takes a comma-separated list of offsets, got '%s'\n", argv[argc - 1]);
             return 2;
         }
-        g_probe_addr = (uint32_t)off;
-        g_probe_set = 1;
+        while (v && *v) {
+            char *comma = strchr(v, ',');
+            if (comma) *comma = '\0';
+            char *end = NULL;
+            errno = 0;
+            unsigned long off = strtoul(v, &end, 0);
+            if (errno || end == v || *end || off > 0xFFFFFFFFul || (off & 3u)) {
+                fprintf(stderr, "arm32_xlate: --probe takes 4-byte aligned guest .text offsets, got '%s'\n", v);
+                return 2;
+            }
+            if (g_probe_n >= (int)(sizeof g_probe_addr / sizeof g_probe_addr[0])) {
+                fprintf(stderr, "arm32_xlate: --probe takes at most %d sites\n", (int)(sizeof g_probe_addr / sizeof g_probe_addr[0]));
+                return 2;
+            }
+            g_probe_addr[g_probe_n++] = (uint32_t)off;
+            v = comma ? comma + 1 : NULL;
+        }
         argc -= 2;
     }
     if (argc == 5 && !strcmp(argv[1], "--raw")) {
