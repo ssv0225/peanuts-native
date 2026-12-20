@@ -308,6 +308,27 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         g[0] = (uint32_t)r[0];
         return;
     case 0x0B: // SleepThread(int64_t ns in r0:r1)
+        // A thread that repeats a short positive sleep from the same guest return site is polling. After two seconds of that,
+        // report the site a bounded number of times: without DM_SVC there is otherwise no trace of where a stalled run sleeps.
+        // The state is thread-local (one guest thread's sleeps say nothing about another's), and a sleep outside the short
+        // range ends the run, so unrelated work between two short sleeps is not reported as one continuous poll.
+        {
+            uint64_t ns = ((uint64_t)g[1] << 32) | g[0];
+            static _Thread_local uint32_t site;       // 0 = no run
+            static _Thread_local uint64_t run_start, last_told;
+            static _Thread_local int told;
+            uint64_t now = now_ns();
+            if (ns > 0 && ns < 20000u) {
+                if (site != g[14]) { site = g[14]; run_start = now; told = 0; last_told = 0; }
+                else if (now - run_start > 2000000000ull && told < 8 && now - last_told > 2000000000ull) {
+                    uint32_t off = 0; const char *m = arm32_pc_desc(g[14], &off);
+                    LOG("arm32: repeated short sleeps for %.1f s at %s+%#x", (double)(now - run_start) / 1e9, m, off);
+                    told++; last_told = now;
+                }
+            } else {
+                site = 0;   // a longer sleep or a yield: the next short sleep starts a new run
+            }
+        }
         r[0] = ((uint64_t)g[1] << 32) | g[0];
         svc_dispatch(0x0B, r);
         return;

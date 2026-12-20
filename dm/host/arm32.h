@@ -215,6 +215,7 @@ typedef struct arm32_ctx {
     uint32_t tls32;            // +0x50: guest 32-bit TPIDRURO (Horizon TLR)
     uint32_t tpidrurw;         // +0x54: guest 32-bit TPIDRURW
     uint32_t pad0[2];          // +0x58
+#define ARM32_CTX_PROBE_LR_OFF  0x58   // pad0[0]: the execution probe saves the guest lr here (arm32_xlate --probe)
     uint8_t  v[16 * 16];       // +0x60: q0..q15 (16-byte aligned)
     void    *svc_tramp;        // +0x160
     void    *fallback_tramp;   // +0x168
@@ -241,6 +242,7 @@ _Static_assert(offsetof(arm32_ctx_t, hle_tramp) == ARM32_CTX_HLE_TRAMP_OFF, "hle
 _Static_assert(offsetof(arm32_ctx_t, mod_dir) == ARM32_CTX_MOD_DIR_OFF, "mod_dir");
 _Static_assert(offsetof(arm32_ctx_t, guest_base) == ARM32_CTX_GBASE_OFF, "guest_base");
 _Static_assert(offsetof(arm32_ctx_t, host_sp_save) == ARM32_CTX_HOST_SP_OFF, "host_sp_save");
+_Static_assert(offsetof(arm32_ctx_t, pad0) == ARM32_CTX_PROBE_LR_OFF, "probe lr scratch");   // translated code embeds 0x58
 
 // Global 32-bit mode state (strong definitions in hle_arm32.c; weak no-op defaults for standalone host unit tests)
 #ifdef DM_ARM32_IMPL
