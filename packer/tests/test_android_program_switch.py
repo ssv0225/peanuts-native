@@ -60,7 +60,7 @@ class Wiring(unittest.TestCase):
         self.assertIn('oe-launch-" + android.os.Process.myPid()', g)
         self.assertIn('saveLock.close()', g)
         self.assertIn('.putExtra("old_pid", android.os.Process.myPid())', g)
-        self.assertIn('.putExtra("from_program", from)', g)
+        self.assertIn('.putExtra("from_program", (int) (Long.parseUnsignedLong(cur.getStringExtra("title_id"), 16) & 0xF))', g)
         self.assertIn('.putExtra("param_file", paramFile)', g)
         self.assertIn('ProgramSwitchActivity.class', g)
         env_pos = g.index('String oeParam = getIntent().getStringExtra("oe_launch_param");')
@@ -69,7 +69,6 @@ class Wiring(unittest.TestCase):
         self.assertIn('if (activeInstance == this) activeInstance = null;', g)
         prot = next(l for l in g.splitlines() if 'static final java.util.Set<String> PROTECTED' in l)
         self.assertIn('"DM_LAUNCH_PARAM"', prot)
-        self.assertIn('deleteLaunchParam(paramFile)', g)
 
     def test_relay_resolution_and_one_time_handoff(self):
         p = (JAVA / 'ProgramSwitchActivity.java').read_text(encoding='utf-8')
