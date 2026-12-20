@@ -12,6 +12,12 @@
 #include <time.h>
 #include <stdatomic.h>
 #include <sys/uio.h>
+#ifndef DM_GAME_ADDR_SPACE
+#define DM_GAME_ADDR_SPACE 0u
+#endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
@@ -151,14 +157,38 @@ void dm_legacy_stack_region(void) {
 // A memory read whose used memory comes within 64 MiB of the reported total lifts it to the pool for the session (one line). hle_nvn.c's sparse-pool rule keeps app_pool
 #define REP_LIFT_MARGIN (UINT64_C(64) << 20)
 static _Atomic uint64_t g_rep_total;   // 0 until the first read
+// The largest total the process can report: the application pool, or the AArch32 address-space
+// process memory limit (1 GiB for 32-bit, 2 GiB for 32-bit without alias; Horizon KAddressSpaceInfo).
+static size_t image_bytes(void);
+static uint64_t memory_total_cap(void) {
+    uint64_t cap = APP_POOL;
+    if (g_is_arm32) {
+        uint64_t a32 = arm32_process_memory_cap(DM_GAME_ADDR_SPACE);
+        if (a32 < cap) cap = a32;
+    }
+    return cap;
+}
+// AArch32 Horizon max heap: max process memory less the mapped module images and main stack
+// (KProcess::Run's SetMaxHeapSize: m_max_process_memory - (main_thread_stack_size + code_size)).
+// The host's main guest stack commits ARM32_MAIN_STACK_COMMIT; image_bytes() is the rounded module footprint.
+static uint64_t arm32_heap_limit(void) {
+    uint64_t cap = arm32_process_memory_cap(DM_GAME_ADDR_SPACE), used = image_bytes();
+    if (!g_is_arm32 || used >= cap) return 0;
+    uint64_t left = cap - used;
+    return left > ARM32_MAIN_STACK_COMMIT ? left - ARM32_MAIN_STACK_COMMIT : 0;
+}
 static uint64_t reported_total(void) {
     uint64_t t = atomic_load(&g_rep_total);
     if (t) return t;
     const char *e = getenv("DM_APP_POOL_MB"); long long mb = e && *e ? atoll(e) : 0;
-    uint64_t low = mb > 0 ? (uint64_t)mb << 20 : 0, exp = 0;
-    t = low && low < APP_POOL ? low : APP_POOL;
-    if (atomic_compare_exchange_strong(&g_rep_total, &exp, t) && mb > 0)   // no switch: no line
-        LOG("[mem] reported total %.2f GB, application pool %.2f GB (DM_APP_POOL_MB)", t / 1073741824.0, APP_POOL / 1073741824.0);
+    int lr = mb > 0 ? 0 : LOW_RAM_APP_POOL_MB();
+    uint64_t cap = memory_total_cap();
+    uint64_t low = mb > 0 ? (uint64_t)mb << 20 : (uint64_t)lr << 20, exp = 0;
+    t = low && low < cap ? low : cap;
+    if (atomic_compare_exchange_strong(&g_rep_total, &exp, t) && (mb > 0 || DM_GAME_LOW_RAM_APP_POOL_MB || cap != APP_POOL))   // a profile without the key and no switch: no line
+        LOG("[mem] reported total %.2f GB, application pool %.2f GB%s (%s)", t / 1073741824.0, APP_POOL / 1073741824.0,
+            cap != APP_POOL ? ", capped by the AArch32 process memory limit" : "",
+            mb > 0 ? "DM_APP_POOL_MB" : lr > 0 ? "the profile's low_ram_app_pool_mb: the low-RAM keys apply" : "the low-RAM keys do not apply");
     return atomic_load(&g_rep_total);
 }
 static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro) n += g_mod[i].size;   // an NRO lives in memory the game allocated (its image and bss buffers)
@@ -167,7 +197,7 @@ static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++)
 // and the heap it opens = pool − 64 MB − 1.75 GB virtual address memory − 1 MB = 0x5be00000, as on hardware); Metroid Dread's main has about 1.8 GB of bss, the engine's static heap, which the Switch counts as used;
 // without it the game asks for pool − 64 MB = 3.15 GB of heap
 // Like image_bytes, exclude NROs: their buffers already belong to the game's heap. Counting every offline-mapped NRO's bss made FFX/X-2's used memory exceed its pool before any LoadModule.
-static size_t big_bss_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro && g_mod[i].patch_off < 0) n += g_mod[i].size - g_mod[i].back_len - g_mod[i].file_image_len; return n; }
+static size_t big_bss_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro && (g_mod[i].patch_off < 0 || g_mod[i].is_arm32)) n += g_mod[i].size - g_mod[i].back_len - g_mod[i].file_image_len; return n; }
 
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
 void svc_guest_range(uint8_t **base, size_t *size) { *base = g_as; *size = g_reserve; }
@@ -674,6 +704,7 @@ static void arm32_free_span(uint64_t addr, uint64_t *base, uint64_t *size) {
     uint64_t hp = gas + l->heap_start, hpe = hp + l->heap_size;
     span_edge(addr, &lo, &hi, tls, l->tls_size);
     span_edge(addr, &lo, &hi, aux, l->aux_size);
+    span_edge(addr, &lo, &hi, gas + l->mirror_start, l->mirror_size);
     span_edge(addr, &lo, &hi, gas + ARM32_HLE_BASE, ARM32_HLE_RESERVE_END - ARM32_HLE_BASE);
     for (int i = 0; i < g_nmod; i++) {
         const module_t *m = &g_mod[i];
@@ -813,8 +844,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
         size_t size = regs[1];
         // Larger than the heap region: ResultOutOfMemory (0xD001), as Horizon's KPageTable::SetHeapSize returns. nn::os::SetMemoryHeapSize turns only that, 103 and LimitReached into
-        // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back
-        if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD001; return 0; }
+        // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back.
+        // On AArch32 the kernel also limits the heap to the process memory limit less the module images and main stack.
+        size_t heap_cap = g_heap_cap;
+        if (g_is_arm32) { uint64_t lim = arm32_heap_limit(); if (lim < heap_cap) heap_cap = (size_t)lim; }
+        if (size > heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, heap_cap); regs[0] = 0xD001; return 0; }
         pthread_mutex_lock(&g_map_lock);
         size_t previous = g_heap_cur, image = image_bytes();
         if (size < previous && map_source_busy((uintptr_t)g_heap + size, previous - size)) {
@@ -909,8 +943,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             const arm32_layout_t *l = arm32_layout_get();
             uint64_t gas = (uint64_t)(uintptr_t)g_as;
             uint64_t tls = gas + l->tls_start, aux = gas + l->aux_start, stk = gas + l->stack_start, hle = gas + ARM32_HLE_BASE;
+            uint64_t mir = gas + l->mirror_start;
             if (addr >= tls && addr < tls + l->tls_size) { base = tls; size = l->tls_size; state = 0x0C/*ThreadLocal*/; perm = 3; }
             else if (addr >= aux && addr < aux + l->aux_size) { base = aux; size = l->aux_size; state = 5/*Heap*/; perm = 3; }
+            else if (addr >= mir && addr < mir + l->mirror_size) { base = mir; size = l->mirror_size; state = 0x0B/*MappedMemory*/; perm = 3; }
             // Only the main thread's committed part of the stack region is mapped as a stack; the rest is free.
             else if (addr >= stk && addr < stk + ARM32_MAIN_STACK_COMMIT) { base = stk; size = ARM32_MAIN_STACK_COMMIT; state = 0xB/*Stack*/; perm = 3; }
             else if (addr >= hle && addr < gas + ARM32_HLE_RESERVE_END) { base = hle; size = ARM32_HLE_RESERVE_END - ARM32_HLE_BASE; state = 1/*Reserved*/; perm = 0; }
@@ -1053,7 +1089,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         switch (id) {
         case I_CoreMask: v = 7; break;
         case I_PriorityMask: v = 0; break;
-        case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
+        case I_AliasAddr: v = g_alias_cap ? (uint64_t)g_alias : 0; break;   case I_AliasSize: v = g_alias_cap; break;
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
         case I_AslrAddr:  v = (uint64_t)g_as;    break;   case I_AslrSize:  v = g_reserve;   break;
         case I_StackAddr: v = (uint64_t)g_stack; break;   case I_StackSize: v = g_stack_cap; break;
@@ -1061,14 +1097,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_lock(&g_map_lock);
             uint64_t used = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
             // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
-            if (g_ml) used += (uint64_t)atomic_load(&g_alias_mapped);
-            // a reported total below the pool (reported_total, above): used memory is the true value; within 64 MiB of that total, the total is lifted to the profile's pool for the
-            // session, and to the limit's pool only once used memory is past the profile's (map_limit_lift: possible only under the larger limit, map_limit.h)
-            uint64_t rt = reported_total(), nt = map_limit_lift(rt, used, REP_LIFT_MARGIN, APP_POOL, g_ml_pool);
-            if (nt != rt) {
-                atomic_store(&g_rep_total, nt);
-                LOG("[mem] reported total lifted %.2f -> %.2f GB (%s): Used %.2f GB; trigger GetInfo id %llu", rt / 1073741824.0, nt / 1073741824.0,
-                    nt == APP_POOL ? "the profile's app_pool" : "the map limit's pool, used is past the profile's app_pool", used / 1073741824.0, (unsigned long long)id);
+            if (DM_GAME_MEM_MAP_LIMIT) used += (uint64_t)atomic_load(&g_alias_mapped);
+            // a reported total below the pool (reported_total, above): used memory is the true value; within 64 MiB of that total, the total is lifted to the cap for the session
+            uint64_t rt = reported_total(), tcap = memory_total_cap();
+            if (rt < tcap && used + REP_LIFT_MARGIN > rt) {
+                atomic_store(&g_rep_total, tcap);
+                LOG("[mem] reported total lifted %.2f -> %.2f GB: Used %.2f GB; trigger GetInfo id %llu", rt / 1073741824.0, tcap / 1073741824.0,
+                    used / 1073741824.0, (unsigned long long)id);
             }
             v = id == I_TotalMem || id == I_TotalNonSys ? reported_total() : used;
             pthread_mutex_unlock(&g_map_lock); break;
@@ -1120,10 +1155,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     }
     case 0x07: {   // PEANUTS: ExitProcess. Program N (1-15) of a multi-program application goes back to program 0, as leaving it on the console does (SONIC X SHADOW
         // GENERATIONS: Sonic Generations' "Return to Game Select" exits its process); the front end starts program 0 (hle_oe.c dm_program_return). Program 0, or
-        // a front end that cannot start another program: as before (the SVC returns and the SDK aborts)
+        // a front end that cannot start another program: as before (the SVC returns and the SDK aborts). A program pack of an application that has only this
+        // program (Super Mario Galaxy, program 3 of a collection whose 3D All-Stars menu is no program of the console's) has left the process: the SVC never returns
         const char *e = getenv("DM_PROGRAM_ID"); uint64_t pid = e ? strtoull(e, NULL, 16) : DM_GAME_PROGRAM_ID;
         int dm_program_return(int index); int idx = (int)(pid & 0xF);
         if (idx > 0 && !(pid & 0xFF0) && dm_program_return(0)) for (;;) sleep(1);
+        if (idx > 0 && !(pid & 0xFF0) && !(pid & ~(uint64_t)0xFFF)) {
+            LOG("ExitProcess of program %d (program pack %llx): the process leaves, as on the console (offline build: no launcher to start another program)", idx, (unsigned long long)pid);
+            for (;;) sleep(1);
+        }
         if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
         regs[0] = 0; return 0;
     }

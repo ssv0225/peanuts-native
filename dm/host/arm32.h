@@ -26,17 +26,43 @@
 #define ARM32_LARGE_MOD_START  ARM32_HLE_RESERVE_END
 #define ARM32_TLS_SIZE         0x01000000u   // guest TLS / ThreadLocalRegion pool (16 MiB)
 #define ARM32_AUX_SIZE         0x05000000u   // guest scratch/argv/env/movie input allocations (80 MiB)
-#define ARM32_STACK_SIZE       0x10000000u   // Horizon stack region (256 MiB)
-#define ARM32_ALIAS_SIZE       0x10000000u   // Horizon alias region (256 MiB)
+#define ARM32_STACK_SIZE       0x10000000u   // host synthetic stack region (256 MiB)
 #define ARM32_MAIN_STACK_COMMIT 0x00400000u  // first 4 MiB of the main thread stack are committed
 #define ARM32_MIRROR_SIZE      0x03000000u   // dedicated host-blob mirror pool (shared fonts), 48 MiB
 #define ARM32_MIRROR_START     (ARM32_GUEST_TOP - ARM32_MIRROR_SIZE)
 
-// Lay out the regions for a given total AArch32 module image span (sum of each image rounded to 64 KiB).
-// Small module sets keep the legacy fixed layout and module base 0x00400000. Larger sets start after the
-// reserved HLE window, reuse the low hole for TLS/AUX, and place stack, alias and heap after the modules.
-// The host-blob mirror pool sits just below the top guard, outside every other region; the heap ends at it.
-// 0 = fitted, -1 = module images do not fit inside the 4 GiB window.
+// Horizon AArch32 address-space constants (Atmosphere KAddressSpaceInfo / svc_memory_map.hpp):
+// AddressSpace32Bit has a 1 GiB heap region and a 1 GiB alias region and a 1 GiB process memory limit;
+// AddressSpace32BitNoReserved gives the alias region's 1 GiB to the heap (2 GiB heap region, no alias)
+// and raises the process memory limit to 2 GiB. Both have a 1 GiB map-small code region [2 MiB, 1 GiB).
+#define ARM32_ADDRSPACE_32BIT          0u
+#define ARM32_ADDRSPACE_32BIT_NOALIAS  2u
+#define ARM32_HORIZON_HEAP32_SIZE      0x40000000u
+#define ARM32_HORIZON_ALIAS32_SIZE     0x40000000u
+#ifndef __ASSEMBLER__
+static inline uint64_t arm32_process_memory_cap(uint32_t addr_space) {
+    return addr_space == ARM32_ADDRSPACE_32BIT_NOALIAS
+        ? (uint64_t)ARM32_HORIZON_HEAP32_SIZE + ARM32_HORIZON_ALIAS32_SIZE
+        : (uint64_t)ARM32_HORIZON_HEAP32_SIZE;
+}
+static inline uint32_t arm32_alias_region_size(uint32_t addr_space) {
+    return addr_space == ARM32_ADDRSPACE_32BIT_NOALIAS ? 0u : ARM32_HORIZON_ALIAS32_SIZE;
+}
+static inline uint32_t arm32_heap_region_size(uint32_t addr_space) {
+    return addr_space == ARM32_ADDRSPACE_32BIT_NOALIAS
+        ? ARM32_HORIZON_HEAP32_SIZE + ARM32_HORIZON_ALIAS32_SIZE
+        : ARM32_HORIZON_HEAP32_SIZE;
+}
+#endif
+
+// Lay out the regions for a given total AArch32 module image span (sum of each image rounded to 64 KiB)
+// and NPDM address-space type (0 = 32-bit, 2 = 32-bit without alias). Small module sets keep the legacy
+// fixed module base 0x00400000. Larger sets start after the reserved HLE window, reuse the low hole for
+// TLS/AUX, and place stack, alias (if the address space has one) and heap after the modules. The heap
+// region has Horizon's size for the address-space type: 1 GiB for 32-bit, 2 GiB for 32-bit without alias
+// (the alias region's 1 GiB moves to the heap, and the alias region is empty). The host-blob mirror pool
+// sits just below the top guard, outside every other region; the heap region must end at or below it.
+// 0 = fitted, -1 = module images or the derived regions do not fit inside the 4 GiB window.
 #ifndef __ASSEMBLER__
 typedef struct arm32_layout {
     uint32_t mod_start, mod_end;      // reserved module image range [mod_start, mod_end)
@@ -65,18 +91,25 @@ static inline int arm32_layout_validate(const arm32_layout_t *l) {
         { l->aux_start, l->aux_size },
         { ARM32_HLE_BASE, ARM32_HLE_RESERVE_END - ARM32_HLE_BASE },
         { l->stack_start, l->stack_size },
-        { l->alias_start, l->alias_size },
+        { l->alias_start, l->alias_size },   // empty for a 32-bit no-alias address space
         { l->heap_start, l->heap_size },
         { l->mirror_start, l->mirror_size },
     };
     for (int i = 0; i < 8; i++) {
-        if (!r[i].n || r[i].s < ARM32_GUEST_MIN) return -1;
+        if (!r[i].n) {
+            if (i == 5) continue;   // alias may be absent (NPDM address space type 2)
+            return -1;
+        }
+        if (r[i].s < ARM32_GUEST_MIN) return -1;
         uint64_t e = (uint64_t)r[i].s + r[i].n;
         if (e > ARM32_GUEST_TOP) return -1;
     }
+    if (l->alias_start < ARM32_GUEST_MIN || l->alias_start > ARM32_GUEST_TOP) return -1;
     for (int i = 0; i < 8; i++) {
+        if (!r[i].n) continue;
         uint64_t a0 = r[i].s, a1 = a0 + r[i].n;
         for (int j = i + 1; j < 8; j++) {
+            if (!r[j].n) continue;
             uint64_t b0 = r[j].s, b1 = b0 + r[j].n;
             if (a0 < b1 && b0 < a1) return -1;
         }
@@ -84,10 +117,17 @@ static inline int arm32_layout_validate(const arm32_layout_t *l) {
     return 0;
 }
 
-static inline int arm32_layout_compute(uint32_t module_bytes, arm32_layout_t *l) {
+static inline int arm32_layout_compute(uint32_t module_bytes, uint32_t addr_space, arm32_layout_t *l) {
     if (!l) return -1;
+    uint32_t alias_size = arm32_alias_region_size(addr_space);
+    uint32_t heap_size = arm32_heap_region_size(addr_space);
     if (module_bytes <= ARM32_SMALL_MOD_END - ARM32_SMALL_MOD_START) {
-        *l = (arm32_layout_t)ARM32_LAYOUT_SMALL_INIT;
+        arm32_layout_t t = ARM32_LAYOUT_SMALL_INIT;
+        t.alias_size = alias_size;
+        t.heap_start = t.alias_start + alias_size;
+        t.heap_size = heap_size;
+        if ((uint64_t)t.heap_start + t.heap_size > ARM32_MIRROR_START) return -1;
+        *l = t;
         return arm32_layout_validate(l);
     }
     uint64_t mod_end = (uint64_t)ARM32_LARGE_MOD_START + module_bytes;
@@ -95,8 +135,8 @@ static inline int arm32_layout_compute(uint32_t module_bytes, arm32_layout_t *l)
     if (mod_end > ARM32_GUEST_TOP) return -1;
     uint64_t stack = mod_end;
     uint64_t alias = stack + ARM32_STACK_SIZE;
-    uint64_t heap = alias + ARM32_ALIAS_SIZE;
-    if (heap >= ARM32_MIRROR_START) return -1;
+    uint64_t heap = alias + alias_size;
+    if (heap + heap_size > ARM32_MIRROR_START) return -1;
     l->mod_start = ARM32_LARGE_MOD_START;
     l->mod_end = (uint32_t)mod_end;
     l->tls_start = ARM32_GUEST_MIN;
@@ -106,9 +146,9 @@ static inline int arm32_layout_compute(uint32_t module_bytes, arm32_layout_t *l)
     l->stack_start = (uint32_t)stack;
     l->stack_size = ARM32_STACK_SIZE;
     l->alias_start = (uint32_t)alias;
-    l->alias_size = ARM32_ALIAS_SIZE;
+    l->alias_size = alias_size;
     l->heap_start = (uint32_t)heap;
-    l->heap_size = (uint32_t)(ARM32_MIRROR_START - heap);
+    l->heap_size = heap_size;
     l->mirror_start = ARM32_MIRROR_START;
     l->mirror_size = ARM32_MIRROR_SIZE;
     return arm32_layout_validate(l);

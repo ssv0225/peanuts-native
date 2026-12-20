@@ -5,6 +5,9 @@
 #define DM_ARM32_IMPL
 #include "hle.h"
 #include "arm32.h"
+#ifndef DM_GAME_ADDR_SPACE
+#define DM_GAME_ADDR_SPACE 0u
+#endif
 #ifdef __ANDROID__
 #include "../gfx/vk_android/vk_android.h"   // PEANUTS: AArch32 guest-Vulkan adapter dispatch
 #endif
@@ -26,7 +29,7 @@ uint64_t guest_ticks(void);
 
 int arm32_layout_init(uint32_t module_bytes) {
     arm32_layout_t l;
-    if (arm32_layout_compute(module_bytes, &l)) return -1;
+    if (arm32_layout_compute(module_bytes, DM_GAME_ADDR_SPACE, &l)) return -1;
     g_arm32_layout = l;
     atomic_store(&g_tls32_next, l.tls_start);
     atomic_store(&g_aux32_next, l.aux_start);
@@ -191,10 +194,38 @@ void *arm32_resolve_slow(arm32_ctx_t *ctx) {
         ctx->r[15], m, off, ctx->r[14], lm, lroff, ctx->r[13], ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3]);
 }
 
+// The guest registers at a trap: the AArch32 fault report is an AArch64 abort and does not show them. r4..r11 frame
+// the caller, and lr tells a `mov lr, pc`-style veneer's return from a BL's (both end up in the same report otherwise)
+static void arm32_dump_guest(const arm32_ctx_t *ctx, uint32_t pc) {
+    static const char *names[16] = {"r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc"};
+    for (int i = 0; i < 16; i += 4) {
+        char b[256];
+        size_t o = 0;
+        for (int k = i; k < i + 4 && k < 16; k++) {
+            uint32_t off = 0;
+            const char *mm = (k == 14 || k == 15 || k == 13) ? arm32_pc_desc(ctx->r[k], &off) : "?";
+            o += (size_t)snprintf(b + o, sizeof b - o, "%s%s=%#x (%s+%#x)", k == i ? "" : " ", names[k], ctx->r[k], mm, off);
+        }
+        LOG("arm32 guest %s", b);
+    }
+    // The frame chain walks back to the caller that branched to this veneer (r11 = fp, then the saved fp and lr at [fp] and [fp+4])
+    uint32_t fp = ctx->r[11];
+    for (int depth = 0; depth < 12 && fp && fp < 0x40000000u; depth++) {
+        const uint32_t *w = (const uint32_t *)(g_guest32_base + fp);
+        uint32_t prev = w[0], ret = w[1], ro = 0;
+        const char *rm = ret ? arm32_pc_desc(ret & ~1u, &ro) : "?";
+        LOG("arm32 caller %d fp=%#x lr=%#x (%s+%#x)", depth, fp, ret, rm, ro);
+        if (prev <= fp) break;
+        fp = prev;
+    }
+    (void)pc;
+}
+
 uint32_t arm32_fallback_insn(uint32_t pc, uint32_t raw_word, arm32_ctx_t *ctx) {
     uint32_t off = 0, lroff = 0;
     const char *m = arm32_pc_desc(pc, &off);
     const char *lm = arm32_pc_desc(ctx->r[14], &lroff);
+    arm32_dump_guest(ctx, pc);
     if (raw_word == 0xE7FFDEFEu || raw_word == 0xE7F000F0u) {
         die("arm32: guest TRAP (%#010x) at %s+%#x (pc=%#x lr=%s+%#x sp=%#x r0=%#x r1=%#x)",
             raw_word, m, off, pc, lm, lroff, ctx->r[13], ctx->r[0], ctx->r[1]);
@@ -206,6 +237,10 @@ uint32_t arm32_fallback_insn(uint32_t pc, uint32_t raw_word, arm32_ctx_t *ctx) {
 
 // ---- 32-bit Horizon SVC Adapter ----
 // Translates Horizon 32-bit SVC register conventions (verified against RF4S sdk.bin) into 64-bit svc_dispatch().
+// Every address argument is a 32-bit guest address and becomes a guest32 address of this host's window.
+// The address calls that take one (SetMemoryPermission, MapMemory, SetProcessMemoryPermission, Map/Unmap/Query
+// ProcessMemory, MapProcessCodeMemory) convert it. The sdk's own 32-bit SVC numbers beyond Horizon's map to the
+// 64-bit nn::fs calls with a program index (0x508 MountRom, 0x509 QueryMountRomCacheSize; hle_fs.c).
 static inline uint64_t g32_to_host(uint32_t a) { return a ? (uint64_t)(uintptr_t)(g_guest32_base + (uint64_t)a) : 0; }
 static inline uint32_t host_to_g32(uint64_t a) {
     if (!a) return 0;
@@ -213,10 +248,18 @@ static inline uint32_t host_to_g32(uint64_t a) {
     if (a >= b && a < b + 0x100000000ULL) return (uint32_t)(a - b);
     return (uint32_t)a;
 }
+// hle_fs.c: the 32-bit sdk's nn::fs calls with a program index (SVC 0x508, 0x509), their arguments in the 32-bit register array
+Result h_fs_MountRomIdx32(const uint32_t *a);
+Result h_fs_QueryRomCacheIdx32(const uint32_t *a);
 
 void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
     uint64_t r[32] = {0};
     uint32_t *g = ctx->r;
+    if (g_flag.svc) {   // DM_SVC: the guest pc at each call, which an AArch32 fault report does not carry
+        uint32_t off = 0;
+        const char *m = arm32_pc_desc(g[15], &off);
+        LOG("svc32 %#x pc=%#x (%s+%#x) lr=%#x r0=%#x r1=%#x r2=%#x r3=%#x", num, g[15], m, off, g[14], g[0], g[1], g[2], g[3]);
+    }
     switch (num) {
     case 0x01: // SetHeapSize: in r1=size; out r0=res, r1=addr32
         r[1] = g[1];
@@ -393,6 +436,12 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         svc_dispatch((int)num, r);
         g[0] = (uint32_t)r[0];
         return;
+    case 0x2E: case 0x2F: case 0x30: case 0x31: case 0x32:   // SetProcessMemoryPermission / MapProcessMemory / UnmapProcessMemory / QueryProcessMemory / MapProcessCodeMemory
+    case 0x33: // SetProcessMemoryAttribute: addresses are 32-bit guest addresses (r0 the destination or the region, r1 the source)
+        r[0] = g32_to_host(g[0]); r[1] = g32_to_host(g[1]); r[2] = g[2]; r[3] = g[3]; r[4] = g[4];
+        svc_dispatch((int)num, r);
+        g[0] = (uint32_t)r[0];
+        return;
     case 0x34: // WaitForAddress(addr [r0], arb_type [r1], value [r2], timeout [r3:r4])
         r[0] = g32_to_host(g[0]); r[1] = g[1]; r[2] = g[2]; r[3] = ((uint64_t)g[4] << 32) | g[3];
         svc_dispatch(0x34, r);
@@ -407,6 +456,11 @@ void arm32_svc_dispatch(uint32_t num, arm32_ctx_t *ctx) {
         svc_dispatch(0x45, r);
         g[0] = (uint32_t)r[0]; g[1] = (uint32_t)r[1]; g[2] = (uint32_t)r[2];
         return;
+    case 0x508: case 0x509: { // PEANUTS: the 32-bit sdk's nn::fs::MountRom(name, index, cache, size) and QueryMountRomCacheSize(out, index), r0..r3 in guest32 (hle_fs.c)
+        uint32_t a[4] = { g[0], g[1], g[2], g[3] };
+        g[0] = num == 0x508 ? h_fs_MountRomIdx32(a) : h_fs_QueryRomCacheIdx32(a);
+        return;
+    }
     default:
         r[0] = g[0]; r[1] = g[1]; r[2] = g[2]; r[3] = g[3];
         svc_dispatch((int)num, r);

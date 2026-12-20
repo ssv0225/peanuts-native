@@ -240,6 +240,8 @@ def header(g):
     # replay's default (on for every game since 0.1.11), on, or off (block-compressed SPARSE textures only and 2D-only mip mirroring, as before)
     spa = g.get('sparse_plain_all', '')
     if spa not in ('', 'on', 'off'): sys.exit(f'{g.id}: sparse_plain_all must be on or off: {spa}')
+    aspace = g.get('addr_space', '0')   # NPDM address space type for arch 32: 0 = 32-bit, 2 = 32-bit without alias (Horizon heap/alias region sizes and process memory limit)
+    if aspace not in ('0', '2'): sys.exit(f'{g.id}: addr_space must be 0 (32-bit) or 2 (32-bit without alias): {aspace}')
     pdq = g.get('push_desc_qcom_old', 'on')   # PEANUTS: Android, Qualcomm's driver before 512.800: draw / compute layouts with push descriptors (vka_pso.c layout_slow; DM_VK_PUSH_DESC overrides): on / off
     if pdq not in ('on', 'off'): sys.exit(f'{g.id}: push_desc_qcom_old must be on or off: {pdq}')   # PEANUTS
     sbg = g.get('sb_gw', 'off')   # PEANUTS: Android: a sized storage buffer's stores count as pending writes for buffer textures (vka_draw.c stage_writes, vka_tbuf.h vka_tbuf_sb_tb): the replay's default for every game now, so `on` changes nothing; read only so profiles that still set it build (profile.bin keeps the field)
@@ -423,6 +425,7 @@ def header(g):
          f'#define DM_GAME_MEM_ALIAS {g.int("mem_alias"):#x}ull',
          f'#define DM_GAME_MEM_STACK {g.int("mem_stack"):#x}ull',
          f'#define DM_GAME_APP_POOL {g.int("app_pool"):#x}ull',
+         f'#define DM_GAME_ADDR_SPACE {int(aspace)}u',   # AArch32 NPDM address space type (arm32.h layout, hle_svc.c memory limits)
          f'#define DM_GAME_MEM_USED {int(g.get("mem_used", "0x4000000"), 0):#x}ull',   # used memory reported beside the heap (hle_svc.c GetInfo UsedMemorySize)
          f'#define DM_GAME_ADDRESS_SPACE {int(asp)}u',   # the NPDM's address space type (0 = not stated): 39 = the Switch's 64 GB alias region (hle_svc.c, guest_layout.h)
          f'#define DM_GAME_SYS_RESOURCE {int(g.get("sys_resource", "0x2000000"), 0):#x}ull',   # the NPDM's system resource size (hle_svc.c GetInfo TotalSystemResourceSize; 0 = no virtual address memory)

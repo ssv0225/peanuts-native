@@ -26,8 +26,21 @@ romfs_marker	hagi.config
 zip_store	.szs:.bfsar:.bfstm:.gcm:.nro:.nrr:.mp4:.png:.metallib
 
 # ---- Memory (provisional bounds) ----
+# NPDM address space type 2 (32-bit without alias): Horizon gives a 2 GiB heap region
+# (Heap32Size 1 GiB + the 1 GiB no-alias heap extension), no alias region, and a 2 GiB
+# process memory limit; the native mem_reserve/mem_alias/mem_stack rows are unused by AArch32.
+addr_space	2
 mem_reserve	0x100000000
-mem_alias	0x10000000
+mem_alias	0x0
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
+
+# Galaxy draws with Vulkan through NERD's Hagi Wii layer, not NVN: its vk* imports go to the phone's
+# loader and driver through dm/gfx/vk_android/vka_guest.c (the AArch32 adapter vka_a32_host.c), with no
+# NVN shader library. Upstream found this on 1.3.1 (dm/games/010099C022B96000): before its first swapchain
+# the game asserts when the surface does not list preTransform INHERIT, which the guest surface now reports
+# (vka_guest.c guest_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, the VI contract); this program's startup
+# aborted at main+0x67ca98 with nn::Result 0x097b2ad1 (module 209) while the path was off.
+guest_vulkan	1f1cb275438e7b0fc6bb2b3ccc7edc77
+shader_note	Super Mario Galaxy has no NVN shaders (its SPIR-V shaders go through the Vulkan layer)
