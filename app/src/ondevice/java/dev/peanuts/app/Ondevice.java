@@ -769,6 +769,12 @@ final class Ondevice {
             startService(job);
         }
 
+        /** The application's card of a program job's game files, the card that stays in the list (null when none) */
+        Game applicationCard(Job j) {
+            for (Game g : Game.load(a)) if (GameList.samePath(g.gameDir, j.dump().getPath())) return g;
+            return null;
+        }
+
         void play() {
             if (job == null) return;
             if (!ready(job)) { Game g = playsOld(job) ? listedGame(job) : null; if (g != null) a.launch(g); return; }   // the older library while the update runs
