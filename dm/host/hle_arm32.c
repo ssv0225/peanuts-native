@@ -1357,16 +1357,74 @@ void arm32_hle_dispatch(uint32_t slot, arm32_ctx_t *ctx) {
     // instruction at a site reached only by a direct branch, where no observation gate can be placed. It logs the registers the
     // site is entered with and changes nothing, so the probe is transparent to the code around it.
     if (s->name && !strcmp(s->name, "dm.probe")) {
-        static _Atomic unsigned long n;
-        unsigned long k = atomic_fetch_add(&n, 1);
-        // lr holds the probed guest pc (the translator loads it there before the call) and the site's own lr is parked in the
-        // context's probe scratch slot, so a run reads as a sequence: which probe site was reached, with what registers, and from
-        // which real caller. That is what names a decision point when several are instrumented at once.
+        // One budget per probed pc: a site that loops must not silence the other sites of the same run (a single global counter
+        // did, and a loop at the first probed instruction hid every later one).
+        enum { PROBE_SITES = 32, PROBE_LINES = 32 };
+        static _Atomic uint32_t seen_pc[PROBE_SITES];
+        static _Atomic uint32_t g_probe_hits[PROBE_SITES];
+        static _Atomic unsigned nsite;
+        uint32_t pc = ctx->r[14];
+        unsigned i = 0, slot_i;
+        for (; i < nsite; i++) if (atomic_load(&seen_pc[i]) == pc) break;
+        if (i == nsite) {
+            if (nsite >= PROBE_SITES) return;                 // more sites than the table holds: ignore, do not overwrite
+            atomic_store(&seen_pc[nsite], pc);
+            slot_i = nsite++;
+        } else slot_i = i;
+        uint32_t hit = atomic_fetch_add(&g_probe_hits[slot_i], 1);
+        if (hit >= PROBE_LINES) return;
         uint32_t poff = 0, loff = 0;
-        const char *pm = arm32_pc_desc(ctx->r[14], &poff), *lm = arm32_pc_desc(ctx->pad0[0], &loff);
-        if (k < 64) LOG("probe: site %s+%#x from lr=%s+%#x r0=%#x r1=%#x r2=%#x r3=%#x sp=%#x",
-                        pm, poff, lm, loff, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[13]);
-        else if (k == 64) LOG("probe: 64 hits, quiet from here (dm.probe)");
+        const char *pm = arm32_pc_desc(pc, &poff), *lm = arm32_pc_desc(ctx->pad0[0], &loff);
+        LOG("probe: site %s+%#x from lr=%s+%#x r0=%#x r1=%#x r2=%#x r3=%#x sp=%#x",
+            pm, poff, lm, loff, ctx->r[0], ctx->r[1], ctx->r[2], ctx->r[3], ctx->r[13]);
+        // DM_PROBE_PEEK on (no value): read [r0], [[r0]] and [[r0]+8], the object, its vtable pointer and its slot 8 entry, so a
+        // decision made on a vtable can be measured instead of inferred from disassembly. Unmapped reads print "-" and are never
+        // dereferenced (arm32_range_is_mapped), so a bad pointer cannot turn a diagnostic into the crash it is diagnosing.
+        // A value is a comma-separated list of guest addresses to read instead.
+        static const char *dump_env;
+        static uint32_t dump_addr[8];
+        static int dump_n = -1;
+        if (dump_n < 0) {
+            dump_n = 0;
+            dump_env = getenv("DM_PROBE_PEEK");
+            if (dump_env && *dump_env) {
+                char buf[256]; snprintf(buf, sizeof buf, "%s", dump_env);
+                for (char *v = strtok(buf, ","); v && dump_n < 8; v = strtok(NULL, ",")) {
+                    char *end = NULL; errno = 0;
+                    unsigned long a = strtoul(v, &end, 0);
+                    if (!errno && end != v && !*end && a <= 0xFFFFFFFFul) dump_addr[dump_n++] = (uint32_t)a;
+                }
+            }
+        }
+        if (dump_env) {
+            char line[512]; int pos = 0;
+            pos += snprintf(line + pos, sizeof line - (size_t)pos, "probe dump:");
+            uint32_t obj = ctx->r[0];
+            if (!dump_n) {   // default: the object in r0, its vtable, and the target of vtable slot 8
+                if (!arm32_range_is_mapped(obj, 4)) { pos += snprintf(line + pos, sizeof line - (size_t)pos, " [r0=%#x unmapped]", obj); }
+                else {
+                    uint32_t vt = *(const uint32_t *)arm32_ptr(obj);
+                    pos += snprintf(line + pos, sizeof line - (size_t)pos, " [r0=%#x]=%#x", obj, vt);
+                    if (vt && arm32_range_is_mapped(vt, 4)) {
+                        uint32_t s0 = *(const uint32_t *)arm32_ptr(vt);
+                        pos += snprintf(line + pos, sizeof line - (size_t)pos, " [vt]=%#x", s0);
+                        if (arm32_range_is_mapped(vt + 8, 4)) {
+                            uint32_t s8 = *(const uint32_t *)(arm32_ptr(vt) + 8);
+                            uint32_t soff = 0; const char *sm = arm32_pc_desc(s8, &soff);
+                            pos += snprintf(line + pos, sizeof line - (size_t)pos, " [vt+8]=%#x(%s+%#x)", s8, sm, soff);
+                        } else pos += snprintf(line + pos, sizeof line - (size_t)pos, " [vt+8]=-");
+                    } else pos += snprintf(line + pos, sizeof line - (size_t)pos, " [vt=%#x unmapped]", vt);
+                }
+            } else {
+                for (int d = 0; d < dump_n && pos < (int)sizeof line - 24; d++) {
+                    if (arm32_range_is_mapped(dump_addr[d], 4))
+                        pos += snprintf(line + pos, sizeof line - (size_t)pos, " [%#x]=%#x", dump_addr[d], *(const uint32_t *)arm32_ptr(dump_addr[d]));
+                    else
+                        pos += snprintf(line + pos, sizeof line - (size_t)pos, " [%#x]=-", dump_addr[d]);
+                }
+            }
+            LOG("%s", line);
+        }
         return;
     }
 #ifdef __ANDROID__   // PEANUTS: A32 guest-Vulkan adapter tokens before the generic bridge path
