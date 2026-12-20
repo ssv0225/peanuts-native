@@ -5,8 +5,14 @@
 #include "hle_coop.h"   // PEANUTS(upstream-candidate): the play history key while a co-op node exists
 
 // Notification event that never fires (GetSystemEvent-style calls return a pointer; bound on the guest thread on first use)
-static _Alignas(16) uint8_t g_ev_notify[0x100], g_ev_invite[0x100];
-static void *quiet_event(uint8_t *ev) { hle_bind_system_event(ev, 0); return ev; }
+// AArch32: the guest SystemEventType must live in the 32-bit guest window.
+static _Alignas(16) uint8_t g_ev_notify_mem[0x100], g_ev_invite_mem[0x100];
+static uint8_t *g_ev_notify, *g_ev_invite;
+static void *quiet_event(uint8_t *host_mem, uint8_t **slot) {
+    uint8_t *ev = host_mem;
+    if (g_is_arm32) { if (!*slot) *slot = (uint8_t *)arm32_ptr(arm32_alloc_aux(0x100, 16)); ev = *slot; }
+    hle_bind_system_event(ev, 0); return ev;
+}
 
 HLE_FORCE("_ZN2nn7friends10InitializeEv", "connects to the friends service (cut)", void, h_fr_Initialize, void) {}
 // AsyncContext: no request is sent; the completion event fires immediately and the result is failure (same as hle_account.c)
@@ -71,10 +77,10 @@ HLE_FORCE("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegis
 HLE_FORCE("_ZN2nn7friends17NotificationQueueC1Ev", "notification queue creates no session (cut)", void, h_fr_NqCtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7friends17NotificationQueueD1Ev", "notification queue has no session to close (cut)", void, h_fr_NqDtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn7friends17NotificationQueue10InitializeERKNS_7account3UidE", "notification queue init fails (cut)", Result, h_fr_NqInit, void *self, const void *uid) { (void)self; (void)uid; return RES_FAIL; }
-HLE_FORCE("_ZN2nn7friends17NotificationQueue14GetSystemEventEv", "notification event never fires (cut)", void *, h_fr_NqGetEv, void *self) { (void)self; return quiet_event(g_ev_notify); }
+HLE_FORCE("_ZN2nn7friends17NotificationQueue14GetSystemEventEv", "notification event never fires (cut)", void *, h_fr_NqGetEv, void *self) { (void)self; return quiet_event(g_ev_notify_mem, &g_ev_notify); }
 HLE_FORCE("_ZN2nn7friends17NotificationQueue3PopEPNS0_16NotificationInfoE", "notification queue is always empty (cut)", Result, h_fr_NqPop, void *self, void *info) { (void)self; (void)info; return RES_FAIL; }
 // Invitations
-HLE_FORCE("_ZN2nn7friends36GetFriendInvitationNotificationEventEv", "invitation notification event never fires (cut)", void *, h_fr_InvEv, void) { return quiet_event(g_ev_invite); }
+HLE_FORCE("_ZN2nn7friends36GetFriendInvitationNotificationEventEv", "invitation notification event never fires (cut)", void *, h_fr_InvEv, void) { return quiet_event(g_ev_invite_mem, &g_ev_invite); }
 HLE_FORCE("_ZN2nn7friends38TryPopFriendInvitationNotificationInfoEPNS_7account3UidEPmPvm", "no invitations (cut)", int, h_fr_InvPop, void *uid, uint64_t *sz, void *buf, size_t n) {
     (void)uid; (void)sz; (void)buf; (void)n; return 0;
 }

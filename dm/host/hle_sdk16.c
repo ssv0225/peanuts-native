@@ -45,12 +45,17 @@ HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device tim
 HLE_FORCE("_ZN2nn4time26StandardNetworkSystemClock14GetCurrentTimeEPNS0_9PosixTimeE", "network clock (offline, unavailable)", Result, h_time_NetNow, int64_t *out) { (void)out; return RES_FAIL; }
 HLE_FORCE("_ZN2nn4time8FinalizeEv", "pairs with Initialize; the host has no session", Result, h_time_Finalize, void) { return RES_OK; }
 // "Ensure network clock availability" async task: no request is sent; the finish event fires immediately and the result is failure. The object itself is untouched (constructor / destructor no-ops), the event lives in host static storage
-static _Alignas(16) uint8_t g_ev_netclock[0x100];
+static _Alignas(16) uint8_t g_ev_netclock_mem[0x100];
+static uint8_t *g_ev_netclock;
+static uint8_t *netclock_event(void) {
+    if (g_is_arm32) { if (!g_ev_netclock) g_ev_netclock = (uint8_t *)arm32_ptr(arm32_alloc_aux(0x100, 16)); return g_ev_netclock; }
+    return g_ev_netclock_mem;
+}
 HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTaskC1Ev", "network clock task constructor; the host opens no session", void, h_time_NcCtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTaskD1Ev", "network clock task destructor; no session to close", void, h_time_NcDtor, void *self) { (void)self; }
 HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask10InitializeENS_2os14EventClearModeE", "network clock task init (offline)", Result, h_time_NcInit, void *self, int mode) { (void)self; (void)mode; return RES_OK; }
-HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9StartTaskEv", "network clock task start: finishes at once with failure", Result, h_time_NcStart, void *self) { (void)self; hle_signal_system_event(g_ev_netclock); return RES_OK; }
-HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask14GetFinishEventEv", "network clock task finish event: already signalled", void *, h_time_NcEvent, void *self) { (void)self; hle_signal_system_event(g_ev_netclock); return g_ev_netclock; }
+HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9StartTaskEv", "network clock task start: finishes at once with failure", Result, h_time_NcStart, void *self) { (void)self; hle_signal_system_event(netclock_event()); return RES_OK; }
+HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask14GetFinishEventEv", "network clock task finish event: already signalled", void *, h_time_NcEvent, void *self) { (void)self; uint8_t *ev = netclock_event(); hle_signal_system_event(ev); return ev; }
 HLE_FORCE("_ZN2nn4time39AsyncEnsureNetworkClockAvailabilityTask9GetResultEv", "network clock task result: offline, failure", Result, h_time_NcResult, void *self) { (void)self; return RES_FAIL; }
 
 // The host has none of the original system shared fonts (0 standard / 1 Simplified Chinese / 2 Simplified Chinese extension / 3 Traditional Chinese / 4 Korean / 5 Nintendo extension) and uses stand-ins:
@@ -202,7 +207,7 @@ static const void *font_payload(const void *p) {
 // PEANUTS: hle_fontll.c sets these when it is part of the host (a test of this file alone leaves them NULL)
 void *(*dm_fontll_enter)(void *engine, const char *what);
 void (*dm_fontll_leave)(void *slot);
-static uint32_t (*font_load)(void *, char *, const void *, unsigned, unsigned);
+static void *font_load;
 static pthread_once_t font_load_once = PTHREAD_ONCE_INIT;
 static void font_load_init(void) {
     font_load = guest_sym("_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj");
@@ -212,7 +217,9 @@ HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj", "shared font BFT
     pthread_once(&font_load_once, font_load_init);
     const void *q = font_payload(data);
     void *fe = dm_fontll_enter ? dm_fontll_enter(self, "LoadFont") : NULL;   // PEANUTS: one thread at a time in an engine (hle_fontll.c)
-    uint32_t r = font_load(self, name, q, index, capacity);
+    uint32_t r = g_is_arm32
+        ? arm32_call6(arm32_addr(font_load), arm32_addr(self), arm32_addr(name), arm32_addr(q), index, capacity, 0)
+        : ((uint32_t (*)(void *, char *, const void *, unsigned, unsigned))font_load)(self, name, q, index, capacity);
     if (fe) dm_fontll_leave(fe);   // PEANUTS
     if (q != data) { static int logged; if (r && !__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) LOG("[RED] shared font: ScalableFontEngine::LoadFont(%s) of the host's stand-in returned %u", name ? name : "?", r); }
     return r;
@@ -225,7 +232,7 @@ HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine8LoadFontEPcPKvjj", "shared font BFT
 #define FONT_ENGINES 16
 static struct { void *self, *game, *host; } font_work[FONT_ENGINES];
 HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine10InitializeEPvj", "a work buffer the stand-in font fits in; the engine itself stays in the SDK", void, h_font_Initialize, void *self, void *buf, unsigned size) {
-    static void (*init)(void *, void *, unsigned);
+    static void *init;
     if (!init && !(init = guest_sym("_ZN2nn6fontll18ScalableFontEngine10InitializeEPvj"))) die("ScalableFontEngine::Initialize not found in the guest");
     if (size < FONT_WORK_MIN) {
         pthread_mutex_lock(&font_mu);
@@ -239,17 +246,20 @@ HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine10InitializeEPvj", "a work buffer th
         pthread_mutex_unlock(&font_mu);
     }
     void *fe = dm_fontll_enter ? dm_fontll_enter(self, "Initialize") : NULL;   // PEANUTS: one thread at a time in an engine (hle_fontll.c)
-    init(self, buf, size);
+    if (g_is_arm32) arm32_call(arm32_addr(init), arm32_addr(self), arm32_addr(buf), size, 0);
+    else ((void (*)(void *, void *, unsigned))init)(self, buf, size);
     if (fe) dm_fontll_leave(fe);   // PEANUTS
 }
 HLE_FORCE("_ZN2nn6fontll18ScalableFontEngine22GetPointerToWorkBufferEv", "the game's own buffer, also when the engine runs on host memory", void *, h_font_WorkBuffer, void *self) {
-    static void *(*get)(void *);
+    static void *get;
     if (!get && !(get = guest_sym("_ZN2nn6fontll18ScalableFontEngine22GetPointerToWorkBufferEv"))) die("ScalableFontEngine::GetPointerToWorkBuffer not found in the guest");
     void *game = NULL;
     pthread_mutex_lock(&font_mu);
     for (int i = 0; i < FONT_ENGINES && font_work[i].self; i++) if (font_work[i].self == self) game = font_work[i].game;
     pthread_mutex_unlock(&font_mu);
-    return game ? game : get(self);
+    if (game) return game;
+    if (g_is_arm32) return arm32_ptr(arm32_call(arm32_addr(get), arm32_addr(self), 0, 0, 0));
+    return ((void *(*)(void *))get)(self);
 }
 // The address points straight at the TTF (past the 8-byte header) and the size excludes the header, except for a game on SDK 11 or later whose main imports ScalableFontEngineHelper::Decode
 //   (dm_sdk_major, dm_game_imports). Super Mario 3D World + Bowser's Fury (SDK 10) records shared fonts as type 0 (main+0x975658), calls no Decode and hands the address
@@ -493,14 +503,20 @@ HLE_FORCE("_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm", "game log → h
 // PEANUTS end
 // Abort: report the call site (module + offset) and the guest backtrace, then exit
 static void diag_abort(uint32_t res, void *lr) {
-    module_t *m = module_of(lr);
+    uint64_t site;
+    if (g_is_arm32) {
+        arm32_ctx_t *c = arm32_thread_ctx();
+        uint32_t lr32 = c ? c->r[14] : 0;   // HLE trampoline saved the guest lr
+        site = (uint64_t)(uintptr_t)arm32_ptr(lr32);
+    } else site = (uint64_t)(uintptr_t)lr;
+    module_t *m = module_of((void *)(uintptr_t)site);
     diag_flush_repeats(0);   // PEANUTS: #976, the repeated line's count before the abort's lines
-    LOG("game called nn::diag abort: Result %#x, call site %s+%#llx", res, m ? m->name : "?", m ? (unsigned long long)((uint8_t *)lr - m->base) : (unsigned long long)(uintptr_t)lr);
-    dm_backtrace((uint64_t)__builtin_frame_address(1));
+    LOG("game called nn::diag abort: Result %#x, call site %s+%#llx", res, m ? m->name : "?", m ? (unsigned long long)(site - (uint64_t)(uintptr_t)m->base) : (unsigned long long)site);
+    if (!g_is_arm32) dm_backtrace((uint64_t)__builtin_frame_address(1));
     die("game aborted");
 }
-HLE_FORCE("_ZN2nn4diag6detail9AbortImplEv", "game aborted", void, h_diag_Abort0, void) { diag_abort(0, __builtin_return_address(0)); }
-HLE_FORCE("_ZN2nn4diag6detail9AbortImplEPKNS_6ResultE", "game aborted (with Result)", void, h_diag_AbortR, const uint32_t *r) { diag_abort(r ? *r : 0, __builtin_return_address(0)); }
+HLE_FORCE("_ZN2nn4diag6detail9AbortImplEv", "game aborted", void, h_diag_Abort0, void) { diag_abort(0, g_is_arm32 ? NULL : __builtin_return_address(0)); }
+HLE_FORCE("_ZN2nn4diag6detail9AbortImplEPKNS_6ResultE", "game aborted (with Result)", void, h_diag_AbortR, const uint32_t *r) { diag_abort(r ? *r : 0, g_is_arm32 ? NULL : __builtin_return_address(0)); }
 HLE_FORCE("_ZN2nn4diag12GetBacktraceEPmi", "backtrace; the host provides none (0 frames)", int, h_diag_Bt, uint64_t *out, int n) { (void)out; (void)n; return 0; }
 // An assert, a C++ exception that nothing caught (std::terminate) or an SDK check reached VAbortImpl: print where it came from and the message's FORMAT, which
 // names the failure on its own ("libc++abi: terminating due to uncaught exception of type ...", Well Dweller's first boot). The arguments the format would fill
@@ -510,7 +526,7 @@ HLE_FORCE("_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserE
           const char *fn, const char *expr, const char *file, int line, const void *res, const void *info, const char *fmt, void *ap) {
     (void)info; (void)ap;
     LOG("[diag] abort at %s: %s (%s:%d) message format %s", fn ? fn : "?", expr ? expr : "?", file ? file : "?", line, fmt ? fmt : "?");
-    diag_abort(res ? *(const uint32_t *)res : 0, __builtin_return_address(0));   // VAbortImpl never returns to its caller
+    diag_abort(res ? *(const uint32_t *)res : 0, g_is_arm32 ? NULL : __builtin_return_address(0));   // VAbortImpl never returns to its caller
 }
 HLE_FORCE("_ZN2nn4diag13GetSymbolNameEPcmm", "symbol name; the host provides none (empty string)", uint64_t, h_diag_SymName, char *buf, size_t n, uint64_t addr) { (void)addr; if (buf && n) buf[0] = 0; return 0; }
 

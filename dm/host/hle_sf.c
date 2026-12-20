@@ -138,8 +138,24 @@ HLE_FORCE("_ZN2nn2sf4hipc6client16DuplicateSessionEPNS_3svc6HandleES4_", "contro
 HLE_FORCE("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", "control request: clone a session (with a tag) → a new host session to the same service", Result, h_sf_DupEx,
           uint32_t *out, uint32_t h, unsigned tag) { (void)tag; return h_sf_Dup(out, h); }
 
+// A64 descriptor guest address from its low word and the high-bit fields of its header word(s).
+static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) {
+    return lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36;
+}
+// AArch32 HIPC (program 3 sdk.bin: HipcMessageBufferAccessor ParseHeader/SetupHeader/SetHeadPointers/SetPointer/SetSend/SetReceiveList):
+// the header, special header (8-byte process ID, then 32-bit copied and moved handles), descriptor word sizes (X 8 bytes,
+// A/B/W 12 bytes, receive list 8 bytes) and data alignment are identical to A64. Only the addresses are 32-bit, in the
+// descriptor's address word, and the A64 high address/size fields are zero (X word0 is {size << 16 | flags & 0xe3f};
+// A/B/W are {size, address, mode}; receive list is {address, size << 16}). Convert them to the 4 GiB guest-window base.
+static uint64_t sf_a32_ptr(uint32_t guest) {
+    return guest ? (uint64_t)(uintptr_t)arm32_ptr(guest) : 0;
+}
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size);
 HLE_FORCE_BIG("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request on a session (svcSendSyncRequest) → answered by the host for its sessions", Result, h_sf_Send,   // PEANUTS: big stack (LOG)
           uint32_t h, uint32_t *m, uint64_t size) {
+    return sf_send_sync_request(h, m, size);
+}
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     int i = sf_slot(h);
     if (i < 0 || size < 0x40) { LOG("[RED] sf: SendSyncRequest on %#x (%llu bytes), not a host session", h, (unsigned long long)size); return 0xe401u; }   // kernel ResultInvalidHandle
     uint8_t *base = (uint8_t *)m;
@@ -181,16 +197,24 @@ HLE_FORCE_BIG("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a requ
         for (unsigned k = 0; k < ncopies && k < 8; k++) rq.copy_in[rq.ncopy_in++] = copies[k];
         uint32_t *q = desc;
         for (unsigned k = 0; k < nx; k++, q += 2)
-            if (k < 4) rq.x[rq.nx++] = (sf_buf){q[1] | (uint64_t)(q[0] >> 12 & 15) << 32 | (uint64_t)(q[0] >> 6 & 7) << 36, q[0] >> 16};
+            if (k < 4) rq.x[rq.nx++] = g_is_arm32
+                ? (sf_buf){sf_a32_ptr(q[1]), q[0] >> 16}
+                : (sf_buf){sf_desc_addr(q[1], q[0] >> 12 & 15, q[0] >> 6 & 7), q[0] >> 16};
         unsigned na = m[0] >> 20 & 15, nb = m[0] >> 24 & 15;
         for (unsigned k = 0; k < na + nb; k++, q += 3) {
-            sf_buf b = {q[1] | (uint64_t)(q[2] >> 28 & 15) << 32 | (uint64_t)(q[2] >> 2 & 7) << 36, q[0] | (uint64_t)(q[2] >> 24 & 15) << 32};
+            sf_buf b = g_is_arm32
+                ? (sf_buf){sf_a32_ptr(q[1]), q[0]}
+                : (sf_buf){sf_desc_addr(q[1], q[2] >> 28 & 15, q[2] >> 2 & 7), q[0] | (uint64_t)(q[2] >> 24 & 15) << 32};
             if (k < na) { if (rq.na < 4) rq.a[rq.na++] = b; } else if (rq.nb < 4) rq.b[rq.nb++] = b;
         }
         unsigned cf = m[1] >> 10 & 15, nc = cf == 2 ? 1 : cf > 2 ? cf - 2 : 0;   // receive list: after the data words
         uint32_t *c = (uint32_t *)(base + data) + ndw;
-        for (unsigned k = 0; k < nc && (uint8_t *)(c + 2) <= base + size; k++, c += 2)
-            if (k < 4) rq.c[rq.nc++] = (sf_buf){c[0] | (uint64_t)(c[1] & 0xffff) << 32, c[1] >> 16};
+        for (unsigned k = 0; k < nc && (uint8_t *)(c + 2) <= base + size; k++, c += 2) {
+            sf_buf cb = g_is_arm32
+                ? (sf_buf){sf_a32_ptr(c[0]), c[1] >> 16}
+                : (sf_buf){sf_desc_addr(c[0], c[1] & 0xffff, 0), c[1] >> 16};
+            if (k < 4) rq.c[rq.nc++] = cb;
+        }
         res = g_sf[i].serve(&rq);
         copy = rq.copy; move = rq.move; child = rq.child;
     } else
@@ -199,14 +223,20 @@ HLE_FORCE_BIG("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a requ
     else if (!strcmp(name, "bt") || !strcmp(name, "btm:u") || !strcmp(name, "btm:core"))
         res = bluetooth_answer(name, dom, obj, cmd, &copy, &move, &child, &value);
     if (first || trace) LOG("sf: %s object %u command %u (%u data words in): result %#x", name, obj, cmd, ndw, res);
-    // The response: no descriptors. Without a handle there is no special header, so the data words start at +8; a copied handle takes a special header (its copy count) and the handle,
-    // so they start at +0x10. The CMIF part starts at +0x10 either way (16-byte aligned); everything after the headers up to the buffer's end reads as zero
-    size_t end = size < 0x1000 ? size : 0x1000, dw = copy || move ? 0x10 : 8;
+    // The response: no descriptors. Without a handle there is no special header, so the data words start at +8; with a copied or moved handle the special header word and its handle
+    // words follow at +8, and the CMIF part starts at the next 16-byte boundary (+0x10 for up to one handle, +0x20 for two). The special header and handle words are the same on
+    // AArch32 and A64 (32-bit handles); everything after the headers up to the buffer's end reads as zero
+    unsigned ncopy = copy ? 1 : 0, nmove = move ? 1 : 0, nhandle = ncopy + nmove;
+    size_t end = size < 0x1000 ? size : 0x1000, dw = 8 + (nhandle ? 4 + 4 * nhandle : 0);
     memset(base, 0, end);
     m[1] = (uint32_t)((end - dw) / 4 < 0x3ff ? (end - dw) / 4 : 0x3ff);
-    if (copy) { m[1] |= 1u << 31; m[2] = 1u << 1; m[3] = copy; }   // special header: no process ID, 1 copy handle, 0 move handles
-    if (move) { m[1] |= 1u << 31; m[2] = 1u << 5; m[3] = move; }
-    size_t out = 0x10 + (dom ? 16 : 0);
+    if (nhandle) {
+        m[1] |= 1u << 31;
+        m[2] = (uint32_t)(ncopy << 1 | nmove << 5);   // special header: no process ID
+        if (copy) m[3] = copy;
+        if (move) m[3 + ncopy] = move;
+    }
+    size_t out = ((dw + 15) & ~(size_t)15) + (dom ? 16 : 0);
     uint32_t *o = (uint32_t *)(base + out); o[0] = 0x4f434653; o[1] = ver; o[2] = res; o[3] = 0;   // "SFCO"; a domain's out-object count before it stays 0
     // PEANUTS: the service's raw output, then its object after it, both within the message buffer (end)
     size_t room = end > out + 16 + 4 ? end - out - 16 - 4 : 0, nout = g_sf[i].serve ? (rq.nout < sizeof rq.out ? rq.nout : sizeof rq.out) : 0;

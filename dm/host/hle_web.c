@@ -46,11 +46,19 @@ __attribute__((weak)) void front_web_shot(const char *path) { (void)path; }
 // PEANUTS: the input hold belongs to a front end that shows the page (dm_input.h upstream). Without one, nothing is ever held; web_page.c is the only caller
 __attribute__((weak)) void dm_input_hold(int on) { (void)on; }
 
-// One page at a time, as the applet; the exit event the guest waits on
+// One page at a time, as the applet; the exit event the guest waits on. Synchronous callers wait
+// on the host condition variable alone: ARM32 SDK code cannot write to a host static event pointer.
+static int g_web_async;
 static _Alignas(16) uint8_t g_ev_web[0x100];
+static uint8_t *g_web_ev;
+static uint8_t *web_event(void) {
+    if (!g_is_arm32) return g_ev_web;
+    if (!g_web_ev) g_web_ev = (uint8_t *)arm32_ptr(arm32_alloc_aux(0x100, 16));
+    return g_web_ev;
+}
 
-static void web_signal_event(void) { hle_signal_system_event(g_ev_web); }
-static void web_clear_event(void) { hle_clear_system_event(g_ev_web); }
+static void web_signal_event(void) { if (g_web_async) hle_signal_system_event(web_event()); }
+static void web_clear_event(void) { if (g_web_async) hle_clear_system_event(web_event()); }
 static void web_log(const char *line) { LOG("%s", line); }
 static const web_page_ops g_web_ops = { front_web_open, front_web_show, front_web_send, front_web_close, dm_input_hold, web_signal_event, web_clear_event, web_log };
 // Installed once, at load, before any thread: the session core then only reads the table (no write races)
@@ -72,8 +80,10 @@ HLE_FORCE("_ZN2nn3web17OfflineWebSession8FinalizeEv", "offline HTML session: a p
 HLE_FORCE_BIG("_ZN2nn3web17OfflineWebSession5StartEPPNS_2os15SystemEventTypeERKNS0_22ShowOfflineHtmlPageArgE", "start an offline HTML page in the host's web view (the stand-in without the page)",
           Result, h_webs_Start, void *s, void **ev, const uint8_t *arg) {
     (void)s;
-    hle_bind_system_event(g_ev_web, 0); hle_clear_system_event(g_ev_web);
-    if (ev) *ev = g_ev_web;
+    g_web_async = 1;
+    uint8_t *evb = web_event();
+    hle_bind_system_event(evb, 0); hle_clear_system_event(evb);
+    if (ev) { if (g_is_arm32) *(uint32_t *)ev = arm32_addr(evb); else *ev = evb; }
     char path[0xc00], cb[0x400];
     web_tlv_str(arg, TLV_DOCUMENT_PATH, path, sizeof path); web_tlv_str(arg, TLV_CALLBACK_URL, cb, sizeof cb);
     int hidden = web_tlv_u32(arg, TLV_BOOT_MODE, BOOT_ALL_FOREGROUND) == BOOT_INITIALLY_HIDDEN;
@@ -104,7 +114,7 @@ HLE_FORCE("_ZN2nn3web17OfflineWebSession11WaitForExitEPNS0_26OfflineHtmlPageRetu
 // The page as an applet the calling thread waits for (Octopath Traveler 0 imports it): shown at once; without the page the cut of before (fails)
 HLE_FORCE_BIG("_ZN2nn3web19ShowOfflineHtmlPageEPNS0_26OfflineHtmlPageReturnValueERKNS0_22ShowOfflineHtmlPageArgE", "offline HTML page in the host's web view, waited for (fails without the page)",
           Result, h_web_Offline, void *rv, const uint8_t *arg) {
-    hle_bind_system_event(g_ev_web, 0); hle_clear_system_event(g_ev_web);
+    g_web_async = 0;
     char path[0xc00], cb[0x400];
     web_tlv_str(arg, TLV_DOCUMENT_PATH, path, sizeof path); web_tlv_str(arg, TLV_CALLBACK_URL, cb, sizeof cb);
     dm_web_opts o = {web_tlv_u32(arg, TLV_KEY_REPEAT_DELAY, 0), web_tlv_u32(arg, TLV_KEY_REPEAT_PULSE, 0)};

@@ -12,6 +12,12 @@
 #include <time.h>
 #include <stdatomic.h>
 #include <sys/uio.h>
+#ifndef DM_GAME_ADDR_SPACE
+#define DM_GAME_ADDR_SPACE 0u
+#endif
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#endif
 
 // Reserve one whole block of guest address space, partitioned the Horizon way (address values are the real addresses returned by the host's mmap).
 // It only takes address space, not memory.
@@ -59,6 +65,21 @@ static void *regions_thread(void *arg);
 static int g_ml; static uint64_t g_ml_pool;   // (0 before mem_init_once: every SVC runs it first)
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    if (g_is_arm32) {
+        const arm32_layout_t *l = arm32_layout_get();
+        g_as = g_guest32_base;
+        g_reserve = 0x100000000ULL;
+        g_stack = g_as + l->stack_start; g_stack_cap = l->stack_size;
+        g_alias = g_as + l->alias_start; g_alias_cap = l->alias_size;
+        g_heap  = g_as + l->heap_start;  g_heap_cap  = l->heap_size;
+        if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+        if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+        LOG("guest32 AS %p +4GiB  modules +%#x..+%#x TLS +%#x (+%#x) aux +%#x (+%#x) heap +%#x (+%#x) alias +%#x (+%#x) stack +%#x (+%#x)",
+            g_as, l->mod_start, l->mod_end, l->tls_start, l->tls_size, l->aux_start, l->aux_size,
+            l->heap_start, l->heap_size, l->alias_start, l->alias_size, l->stack_start, l->stack_size);
+        dm_gfx_guest_region(g_heap, g_heap_cap, "heap"); dm_gfx_guest_region(g_alias, g_alias_cap, "alias");
+        return;
+    }
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
@@ -136,14 +157,38 @@ void dm_legacy_stack_region(void) {
 // A memory read whose used memory comes within 64 MiB of the reported total lifts it to the pool for the session (one line). hle_nvn.c's sparse-pool rule keeps app_pool
 #define REP_LIFT_MARGIN (UINT64_C(64) << 20)
 static _Atomic uint64_t g_rep_total;   // 0 until the first read
+// The largest total the process can report: the application pool, or the AArch32 address-space
+// process memory limit (1 GiB for 32-bit, 2 GiB for 32-bit without alias; Horizon KAddressSpaceInfo).
+static size_t image_bytes(void);
+static uint64_t memory_total_cap(void) {
+    uint64_t cap = APP_POOL;
+    if (g_is_arm32) {
+        uint64_t a32 = arm32_process_memory_cap(DM_GAME_ADDR_SPACE);
+        if (a32 < cap) cap = a32;
+    }
+    return cap;
+}
+// AArch32 Horizon max heap: max process memory less the mapped module images and main stack
+// (KProcess::Run's SetMaxHeapSize: m_max_process_memory - (main_thread_stack_size + code_size)).
+// The host's main guest stack commits ARM32_MAIN_STACK_COMMIT; image_bytes() is the rounded module footprint.
+static uint64_t arm32_heap_limit(void) {
+    uint64_t cap = arm32_process_memory_cap(DM_GAME_ADDR_SPACE), used = image_bytes();
+    if (!g_is_arm32 || used >= cap) return 0;
+    uint64_t left = cap - used;
+    return left > ARM32_MAIN_STACK_COMMIT ? left - ARM32_MAIN_STACK_COMMIT : 0;
+}
 static uint64_t reported_total(void) {
     uint64_t t = atomic_load(&g_rep_total);
     if (t) return t;
     const char *e = getenv("DM_APP_POOL_MB"); long long mb = e && *e ? atoll(e) : 0;
-    uint64_t low = mb > 0 ? (uint64_t)mb << 20 : 0, exp = 0;
-    t = low && low < APP_POOL ? low : APP_POOL;
-    if (atomic_compare_exchange_strong(&g_rep_total, &exp, t) && mb > 0)   // no switch: no line
-        LOG("[mem] reported total %.2f GB, application pool %.2f GB (DM_APP_POOL_MB)", t / 1073741824.0, APP_POOL / 1073741824.0);
+    int lr = mb > 0 ? 0 : LOW_RAM_APP_POOL_MB();
+    uint64_t cap = memory_total_cap();
+    uint64_t low = mb > 0 ? (uint64_t)mb << 20 : (uint64_t)lr << 20, exp = 0;
+    t = low && low < cap ? low : cap;
+    if (atomic_compare_exchange_strong(&g_rep_total, &exp, t) && (mb > 0 || DM_GAME_LOW_RAM_APP_POOL_MB || cap != APP_POOL))   // a profile without the key and no switch: no line
+        LOG("[mem] reported total %.2f GB, application pool %.2f GB%s (%s)", t / 1073741824.0, APP_POOL / 1073741824.0,
+            cap != APP_POOL ? ", capped by the AArch32 process memory limit" : "",
+            mb > 0 ? "DM_APP_POOL_MB" : lr > 0 ? "the profile's low_ram_app_pool_mb: the low-RAM keys apply" : "the low-RAM keys do not apply");
     return atomic_load(&g_rep_total);
 }
 static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro) n += g_mod[i].size;   // an NRO lives in memory the game allocated (its image and bss buffers)
@@ -152,7 +197,7 @@ static size_t image_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++)
 // and the heap it opens = pool − 64 MB − 1.75 GB virtual address memory − 1 MB = 0x5be00000, as on hardware); Metroid Dread's main has about 1.8 GB of bss, the engine's static heap, which the Switch counts as used;
 // without it the game asks for pool − 64 MB = 3.15 GB of heap
 // Like image_bytes, exclude NROs: their buffers already belong to the game's heap. Counting every offline-mapped NRO's bss made FFX/X-2's used memory exceed its pool before any LoadModule.
-static size_t big_bss_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro && g_mod[i].patch_off < 0) n += g_mod[i].size - g_mod[i].back_len - g_mod[i].file_image_len; return n; }
+static size_t big_bss_bytes(void) { size_t n = 0; for (int i = 0; i < g_nmod; i++) if (!g_mod[i].nro && (g_mod[i].patch_off < 0 || g_mod[i].is_arm32)) n += g_mod[i].size - g_mod[i].back_len - g_mod[i].file_image_len; return n; }
 
 // For memory accounting (memstat.m): the range of the whole guest address space block (base = NULL when not initialized)
 void svc_guest_range(uint8_t **base, size_t *size) { *base = g_as; *size = g_reserve; }
@@ -384,6 +429,32 @@ static void module_data_query(const module_t *m, uint64_t off, uint64_t *lo, uin
     if (m->patch_off > 0) module_readonly_run(off, (uint64_t)m->patch_off & ~UINT64_C(0x3fff), m->size, lo, hi, perm);
     if (m->back_len) module_readonly_run(off, m->back_off, m->back_off + m->back_len, lo, hi, perm);
     module_readonly_run(off, m->key_page_off, m->key_page_off + m->key_page_size, lo, hi, perm);
+}
+// Loaded module (A64 and A32): report the regions in Horizon's layout -- code [0, ro)
+// Code+RX, read-only [ro, data) Code+R, data and bss [data, patch area) CodeData+RW.
+// The SDK's C++ exception unwinding (nn::ro::detail::GetExceptionInfo) walks back from
+// the PC over "Code+RX" regions to find the module start, forward over Code then
+// CodeData to find its end, then reads MOD0 at the module start for .eh_frame_hdr.
+// The rewriter's patch area is reported as CodeData+RX: modules sit back to back in
+// the host, and an executable patch area reported as Code+RX would merge the previous
+// module into the backward walk. Modules with the patch area before the base
+// (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss
+// run to the end of the image, or to a back patch area (patch_nso.py TWO), which is
+// reported as CodeData+RX like a patch area after the image.
+static void query_module_memory(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
+    module_t *mm = module_of((void *)(uintptr_t)addr);
+    uint64_t off = addr - (uint64_t)(uintptr_t)mm->base, mb = (uint64_t)(uintptr_t)mm->base;
+    uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->back_len ? mm->back_off : mm->size;
+    if (addr < mb)     { *base = mb + mm->patch_off; *size = mm->patch_len;        *state = 4/*CodeData*/; *perm = 5; }
+    else if (off < ro) { *base = mb;                  *size = ro;                   *state = 3/*Code*/;     *perm = 5; }
+    else if (off < da) { *base = mb + ro;             *size = da - ro;              *state = 3/*Code*/;     *perm = 1; }
+    else if (off < pa) { *base = mb + da;             *size = pa - da;              *state = 4/*CodeData*/; *perm = 3; }
+    else               { *base = mb + pa;             *size = mm->size - pa;        *state = 4/*CodeData*/; *perm = 5; }
+    if (*state == 4 && *perm == 3) {
+        uint64_t lo = *base - mb, hi = lo + *size;
+        module_data_query(mm, off, &lo, &hi, perm);
+        *base = mb + lo; *size = hi - lo;
+    }
 }
 static int map_source_backed(uint64_t src, uint64_t size) {
     if (memory_contains((uintptr_t)g_heap, g_heap_cur, src, size)) return 1;
@@ -619,6 +690,57 @@ static void host_free_span(uint64_t addr, uint64_t *base, uint64_t *size, uint64
     }
     *base = lo; *size = hi - lo;
 }
+// AArch32 free span inside the 4 GiB guest window: a gap between the layout's
+// regions (TLS, AUX, stack, alias, heap), loaded modules, mapped pages and
+// MapMemory destinations. The uncommitted parts of the stack, alias and heap
+// regions are free runs within their own layout range, so a query never crosses a
+// layout region boundary into an unrelated address range. Caller holds g_map_lock.
+static void arm32_free_span(uint64_t addr, uint64_t *base, uint64_t *size) {
+    const arm32_layout_t *l = arm32_layout_get();
+    uint64_t gas = (uint64_t)(uintptr_t)g_as, lo = gas, hi = gas + 0x100000000ULL;
+    uint64_t tls = gas + l->tls_start, aux = gas + l->aux_start;
+    uint64_t stk = gas + l->stack_start, stke = stk + l->stack_size;
+    uint64_t al = gas + l->alias_start, ale = al + l->alias_size;
+    uint64_t hp = gas + l->heap_start, hpe = hp + l->heap_size;
+    span_edge(addr, &lo, &hi, tls, l->tls_size);
+    span_edge(addr, &lo, &hi, aux, l->aux_size);
+    span_edge(addr, &lo, &hi, gas + l->mirror_start, l->mirror_size);
+    span_edge(addr, &lo, &hi, gas + ARM32_HLE_BASE, ARM32_HLE_RESERVE_END - ARM32_HLE_BASE);
+    for (int i = 0; i < g_nmod; i++) {
+        const module_t *m = &g_mod[i];
+        if (m->nro && !m->loaded) continue;
+        span_edge(addr, &lo, &hi, (uintptr_t)m->base, m->size);
+        if (m->patch_off < 0) span_edge(addr, &lo, &hi, (uintptr_t)m->base + m->patch_off, m->patch_len);
+    }
+    for (int i = 0; i < g_nmap; i++) span_edge(addr, &lo, &hi, g_map[i].base, g_map[i].size);
+    for (int i = 0; i < g_npmap; i++) span_edge(addr, &lo, &hi, g_pmap[i].dst, g_pmap[i].size);
+    // Stack: the main thread's committed first pages are a region; the rest of the stack region is a free run inside it.
+    uint64_t stk_commit = stk + ARM32_MAIN_STACK_COMMIT;
+    if (addr >= stk && addr < stke) {
+        if (stk_commit > lo) lo = stk_commit;
+        if (stke < hi) hi = stke;
+    } else if (addr < stk) { if (stk < hi) hi = stk; }
+    else { if (stke > lo) lo = stke; }
+    // Alias: mapped pages are the only occupied part; an unmapped run is free.
+    if (al < ale) {
+        if (addr >= al && addr < ale) {
+            uint64_t rb = 0, rn = 0; int mapped = 0;
+            alias_query(addr, &rb, &rn, &mapped);
+            if (rb > lo) lo = rb;
+            uint64_t re = rb + rn; if (re > ale) re = ale;
+            if (re < hi) hi = re;
+        } else if (addr < al) { if (al < hi) hi = al; }
+        else { if (ale > lo) lo = ale; }
+    }
+    // Heap: opened pages are a region; the unopened part is a free run inside the heap range.
+    if (addr >= hp && addr < hpe) {
+        uint64_t open = hp + g_heap_cur;
+        if (open > lo) lo = open;
+        if (hpe < hi) hi = hpe;
+    } else if (addr < hp) { if (hp < hi) hi = hp; }
+    else { if (hpe > lo) lo = hpe; }
+    *base = lo; *size = hi - lo;
+}
 
 // svcMapProcessMemory / svcUnmapProcessMemory on this process, in a run with a hook module (dm.h g_hook_pack). exlaunch's RwPages maps a writable view of module code at a
 // free address it picks in ASLR space (libnx virtmem: outside the heap and alias regions, so here before the alias region or in the stack region), writes hooks and
@@ -722,8 +844,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
         size_t size = regs[1];
         // Larger than the heap region: ResultOutOfMemory (0xD001), as Horizon's KPageTable::SetHeapSize returns. nn::os::SetMemoryHeapSize turns only that, 103 and LimitReached into
-        // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back
-        if (size > g_heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, g_heap_cap); regs[0] = 0xD001; return 0; }
+        // os::ResultOutOfMemory and aborts on anything else; Donkey Kong Country: Tropical Freeze finds its heap size by a binary search between 3 and 6 GB, which needs the error back.
+        // On AArch32 the kernel also limits the heap to the process memory limit less the module images and main stack.
+        size_t heap_cap = g_heap_cap;
+        if (g_is_arm32) { uint64_t lim = arm32_heap_limit(); if (lim < heap_cap) heap_cap = (size_t)lim; }
+        if (size > heap_cap) { LOG("SetHeapSize OOM: req %#zx > cap %#zx", size, heap_cap); regs[0] = 0xD001; return 0; }
         pthread_mutex_lock(&g_map_lock);
         size_t previous = g_heap_cur, image = image_bytes();
         if (size < previous && map_source_busy((uintptr_t)g_heap + size, previous - size)) {
@@ -799,6 +924,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     }
     case 0x06: {  // QueryMemory(MemoryInfo* out, PageInfo* pout, addr) → x1 = pageinfo
         uint64_t mi = regs[0], addr = regs[2];
+        if (g_is_arm32 && !addr && g_as) addr = (uint64_t)(uintptr_t)g_as;   // the 32-bit adapter maps guest address 0 to NULL; address 0 is the start of the guest window
         // MemoryInfo: base(0) size(8) state(0x10) attr(0x14) perm(0x18) ...
         uint8_t *a = (uint8_t *)addr;
         uint64_t base, size, state, perm;
@@ -812,6 +938,20 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         else if ((k = map_find(addr, 1))) { base=g_map[k-1].base; size=g_map[k-1].size; state=g_map[k-1].state; perm=3; }
         else if ((k = pmap_find(addr, 1))) { base=g_pmap[k-1].dst; size=g_pmap[k-1].size; state=0x0F/*SharedCode*/; perm=3; }   // PEANUTS: a view of code
         else if (in_alias && mapped) { base=rb; size=rn; state=5; perm=3; }
+        else if (g_is_arm32 && module_of(a)) { query_module_memory(addr, &base, &size, &state, &perm); }
+        else if (g_is_arm32 && a >= g_as && a < g_as + g_reserve) {
+            const arm32_layout_t *l = arm32_layout_get();
+            uint64_t gas = (uint64_t)(uintptr_t)g_as;
+            uint64_t tls = gas + l->tls_start, aux = gas + l->aux_start, stk = gas + l->stack_start, hle = gas + ARM32_HLE_BASE;
+            uint64_t mir = gas + l->mirror_start;
+            if (addr >= tls && addr < tls + l->tls_size) { base = tls; size = l->tls_size; state = 0x0C/*ThreadLocal*/; perm = 3; }
+            else if (addr >= aux && addr < aux + l->aux_size) { base = aux; size = l->aux_size; state = 5/*Heap*/; perm = 3; }
+            else if (addr >= mir && addr < mir + l->mirror_size) { base = mir; size = l->mirror_size; state = 0x0B/*MappedMemory*/; perm = 3; }
+            // Only the main thread's committed part of the stack region is mapped as a stack; the rest is free.
+            else if (addr >= stk && addr < stk + ARM32_MAIN_STACK_COMMIT) { base = stk; size = ARM32_MAIN_STACK_COMMIT; state = 0xB/*Stack*/; perm = 3; }
+            else if (addr >= hle && addr < gas + ARM32_HLE_RESERVE_END) { base = hle; size = ARM32_HLE_RESERVE_END - ARM32_HLE_BASE; state = 1/*Reserved*/; perm = 0; }
+            else { arm32_free_span(addr, &base, &size); state = 0; perm = 0; }
+        }
         else if (a >= g_as && a < g_as + g_reserve) {   // free: up to the adjacent mapping/heap boundary
             uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve;
             if (a >= g_heap) lo = (uint64_t)g_heap + g_heap_cur;
@@ -834,26 +974,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         else if (g_rtld && a >= g_rtld && a < g_rtld + 3 * RTLD_PAGE) {   // PEANUTS: the stand-in rtld (loader.c rtld_standin): Code+RX, Code+R, CodeData+RW, as a module
             k = (int)((a - g_rtld) / RTLD_PAGE); base = (uint64_t)(uintptr_t)g_rtld + (uint64_t)k * RTLD_PAGE; size = RTLD_PAGE;
             state = k < 2 ? 3 : 4; perm = k == 0 ? 5 : k == 1 ? 1 : 3; }
-        else if (module_of(a)) {
-            // Loaded module: report the regions in Horizon's layout -- code [0, ro) Code+RX, read-only [ro, data) Code+R, data and bss [data, patch area) CodeData+RW.
-            // The SDK's C++ exception unwinding (nn::ro::detail::GetExceptionInfo) walks back from the PC over "Code+RX" regions to find the module start, forward over Code then CodeData to find its end, then reads MOD0 at the module start for .eh_frame_hdr.
-            // Previously "the 4 KiB page around it, Code+RX" was reported: the backward walk ran on into other memory, found no MOD0 and aborted (Engage's IL2CPP throws a C++ exception for every managed exception).
-            // The rewriter's patch area is reported as CodeData+RX: modules sit back to back in the host, and an executable patch area reported as Code+RX would merge the previous module into the backward walk
-            // Modules with the patch area before the base (patch_off < 0): the patch area is reported alone as CodeData+RX, and data and bss run to the end of the image, or to a back patch area
-            // (patch_nso.py TWO), which is reported as CodeData+RX like a patch area after the image
-            module_t *mm = module_of(a); uint64_t off = (uint64_t)(a - mm->base), mb = (uint64_t)mm->base;
-            uint64_t ro = mm->ro_off ? mm->ro_off : mm->text_end, da = mm->data_off ? mm->data_off : ro, pa = mm->patch_off > 0 ? (uint64_t)mm->patch_off : mm->back_len ? mm->back_off : mm->size;
-            if (a < mm->base)  { base = mb + mm->patch_off; size = mm->patch_len; state = 4/*CodeData*/; perm = 5; }
-            else if (off < ro) { base = mb;      size = ro;            state = 3/*Code*/;     perm = 5; }
-            else if (off < da) { base = mb + ro; size = da - ro;       state = 3/*Code*/;     perm = 1; }
-            else if (off < pa) { base = mb + da; size = pa - da;       state = 4/*CodeData*/; perm = 3; }
-            else               { base = mb + pa; size = mm->size - pa; state = 4/*CodeData*/; perm = 5; }
-            if (state == 4 && perm == 3) {
-                uint64_t lo = base - mb, hi = lo + size;
-                module_data_query(mm, off, &lo, &hi, &perm);
-                base = mb + lo; size = hi - lo;
-            }
-        }
+        else if (module_of(a)) { query_module_memory(addr, &base, &size, &state, &perm); }
         else {
             // The address lies in "the current host thread's stack": report the whole stack (state 0xB = stack). When the SDK initializes the main thread record it queries here with the sp at that moment and takes the reported range as the main thread stack;
             // later nn::os::GetCurrentStackInfo asserts that sp is still inside that range and aborts if not. Previously every address outside the guest address space was reported as "the 4 KiB page containing it",
@@ -968,7 +1089,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         switch (id) {
         case I_CoreMask: v = 7; break;
         case I_PriorityMask: v = 0; break;
-        case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
+        case I_AliasAddr: v = g_alias_cap ? (uint64_t)g_alias : 0; break;   case I_AliasSize: v = g_alias_cap; break;
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;
         case I_AslrAddr:  v = (uint64_t)g_as;    break;   case I_AslrSize:  v = g_reserve;   break;
         case I_StackAddr: v = (uint64_t)g_stack; break;   case I_StackSize: v = g_stack_cap; break;
@@ -976,14 +1097,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             pthread_mutex_lock(&g_map_lock);
             uint64_t used = g_heap_cur + DM_GAME_MEM_USED + big_bss_bytes();   // profile mem_used, 64 MB unless the game needs more (see mem_used in dm/games/README.md)
             // with mem_map_limit, the pages mapped in the alias region count too, as on Horizon (the limit in MapPhysicalMemory is the pool less this)
-            if (g_ml) used += (uint64_t)atomic_load(&g_alias_mapped);
-            // a reported total below the pool (reported_total, above): used memory is the true value; within 64 MiB of that total, the total is lifted to the profile's pool for the
-            // session, and to the limit's pool only once used memory is past the profile's (map_limit_lift: possible only under the larger limit, map_limit.h)
-            uint64_t rt = reported_total(), nt = map_limit_lift(rt, used, REP_LIFT_MARGIN, APP_POOL, g_ml_pool);
-            if (nt != rt) {
-                atomic_store(&g_rep_total, nt);
-                LOG("[mem] reported total lifted %.2f -> %.2f GB (%s): Used %.2f GB; trigger GetInfo id %llu", rt / 1073741824.0, nt / 1073741824.0,
-                    nt == APP_POOL ? "the profile's app_pool" : "the map limit's pool, used is past the profile's app_pool", used / 1073741824.0, (unsigned long long)id);
+            if (DM_GAME_MEM_MAP_LIMIT) used += (uint64_t)atomic_load(&g_alias_mapped);
+            // a reported total below the pool (reported_total, above): used memory is the true value; within 64 MiB of that total, the total is lifted to the cap for the session
+            uint64_t rt = reported_total(), tcap = memory_total_cap();
+            if (rt < tcap && used + REP_LIFT_MARGIN > rt) {
+                atomic_store(&g_rep_total, tcap);
+                LOG("[mem] reported total lifted %.2f -> %.2f GB: Used %.2f GB; trigger GetInfo id %llu", rt / 1073741824.0, tcap / 1073741824.0,
+                    used / 1073741824.0, (unsigned long long)id);
             }
             v = id == I_TotalMem || id == I_TotalNonSys ? reported_total() : used;
             pthread_mutex_unlock(&g_map_lock); break;
@@ -999,7 +1119,13 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: {
+            if (g_is_arm32) { static uint32_t exc32; if (!exc32) exc32 = arm32_alloc_aux(0x1000, 0x1000); v = (uint64_t)(uintptr_t)arm32_ptr(exc32); }
+            else { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; }
+            break;
+        }
+        // Initial process ID range: the host runs one process, so there is no range to report.
+        case I_InitProcIdRange: v = 0; break;
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;
@@ -1029,10 +1155,15 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     }
     case 0x07: {   // PEANUTS: ExitProcess. Program N (1-15) of a multi-program application goes back to program 0, as leaving it on the console does (SONIC X SHADOW
         // GENERATIONS: Sonic Generations' "Return to Game Select" exits its process); the front end starts program 0 (hle_oe.c dm_program_return). Program 0, or
-        // a front end that cannot start another program: as before (the SVC returns and the SDK aborts)
+        // a front end that cannot start another program: as before (the SVC returns and the SDK aborts). A program pack of an application that has only this
+        // program (Super Mario Galaxy, program 3 of a collection whose 3D All-Stars menu is no program of the console's) has left the process: the SVC never returns
         const char *e = getenv("DM_PROGRAM_ID"); uint64_t pid = e ? strtoull(e, NULL, 16) : DM_GAME_PROGRAM_ID;
         int dm_program_return(int index); int idx = (int)(pid & 0xF);
         if (idx > 0 && !(pid & 0xFF0) && dm_program_return(0)) for (;;) sleep(1);
+        if (idx > 0 && !(pid & 0xFF0) && !(pid & ~(uint64_t)0xFFF)) {
+            LOG("ExitProcess of program %d (program pack %llx): the process leaves, as on the console (offline build: no launcher to start another program)", idx, (unsigned long long)pid);
+            for (;;) sleep(1);
+        }
         if (!g_seen[num & 0xff]) { g_seen[num & 0xff] = 1; LOG("SVC %#x x0=%#llx x1=%#llx x2=%#llx (placeholder returns success)", num, regs[0], regs[1], regs[2]); }
         regs[0] = 0; return 0;
     }

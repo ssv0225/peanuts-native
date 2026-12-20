@@ -1,0 +1,51 @@
+# AArch32 profile for program 3 of Super Mario 3D All-Stars (Super Mario Galaxy).
+# Boots and is playable on an AYN Thor with Turnip; README.md records the intermittent relaunch-cutscene stall and the town-square audio dropouts.
+# The modules are 32-bit ARM (AArch32) ELF images and need the dedicated AOT AArch32 path; ordinary Android packing refuses them.
+
+# ---- Identity ----
+title_id	010049900F546003
+program_id	010049900F546003
+arch	32
+
+# ---- App ----
+program_of	010049900F546000
+name	Super Mario 3D All-Stars: Super Mario Galaxy
+ipa	SuperMarioGalaxy.ipa
+app_category	public.app-category.games
+pad_layout	full
+op_mode	handheld
+
+# ---- Versions ----
+build	v393216	1.1.4	main=1f1cb275438e7b0fc6bb2b3ccc7edc77	subsdk0=87513fab3620601795556b0b894b73ed	subsdk1=ed41ac97838b20bd85a54e6d7a0f4263	subsdk2=4141d0a75c8cb4f44763b6485ea8a52c	subsdk3=e9dd08f5194cddaeb8c67356fa5a9e98	subsdk4=67cbf90b3f82394207d70ee2dc38a2af	sdk=1b311275604e09eb7edb18727a97e51c
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# main, subsdk0 (NintendoSDK_movie) and sdk. subsdk1-4 are GLSLC, nn::pcm, NVIDIA's OpenGL driver and NVIDIA's Vulkan driver,
+# which the host supplies itself. Measured here with all seven loaded: subsdk4 mapped as a guest module and the AArch32 adapter
+# logged vk_icdGetInstanceProcAddr from it as "unsupported Vulkan procedure (installed failing stub)", so main's ICD entry
+# went to a stub while the game still created its instance, device and swapchain through the host's guest Vulkan layer. The
+# three-module list drops that competing driver; whether it changes the frame path is what the next run measures.
+modules	main subsdk0 sdk
+romfs_marker	hagi.config
+zip_store	.szs:.bfsar:.bfstm:.gcm:.nro:.nrr:.mp4:.png:.metallib
+
+# ---- Memory (provisional bounds) ----
+# NPDM address space type 2 (32-bit without alias): Horizon gives a 2 GiB heap region
+# (Heap32Size 1 GiB + the 1 GiB no-alias heap extension), no alias region, and a 2 GiB
+# process memory limit; the native mem_reserve/mem_alias/mem_stack rows are unused by AArch32.
+addr_space	2
+mem_reserve	0x100000000
+mem_alias	0x0
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Galaxy draws with Vulkan through NERD's Hagi Wii layer, not NVN: its vk* imports go to the phone's
+# loader and driver through dm/gfx/vk_android/vka_guest.c (the AArch32 adapter vka_a32_host.c), with no
+# NVN shader library. Upstream found this on 1.3.1 (dm/games/010099C022B96000): before its first swapchain
+# the game asserts when the surface does not list preTransform INHERIT, which the guest surface now reports
+# (vka_guest.c guest_vkGetPhysicalDeviceSurfaceCapabilitiesKHR, the VI contract); this program's startup
+# aborted at main+0x67ca98 with nn::Result 0x097b2ad1 (module 209) while the path was off.
+guest_vulkan	1f1cb275438e7b0fc6bb2b3ccc7edc77
+shader_note	Super Mario Galaxy has no NVN shaders (its SPIR-V shaders go through the Vulkan layer)

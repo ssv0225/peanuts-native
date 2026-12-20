@@ -102,9 +102,14 @@ static pthread_mutex_t g_efd_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_efd_cv = PTHREAD_COND_INITIALIZER;   // broadcast on every change of a counter
 static int efd_slot(int fd) { int i = fd - EFD_BASE; return i >= 0 && i < EFD_MAX && g_efd[i].used ? i : -1; }   // caller holds g_efd_mu
 static int efd_err(int sk, int libc) {   // -1 with the socket error code and the guest's errno
-    static int *(*loc)(void); t_skerr = sk;
+    static void *loc; t_skerr = sk;
     if (!loc) loc = guest_sym("__errno_location");
-    if (loc) *loc() = libc;
+    if (loc) {
+        if (g_is_arm32) {
+            uint32_t p = arm32_call(arm32_addr(loc), 0, 0, 0, 0);
+            if (p) *(int *)arm32_ptr(p) = libc;
+        } else ((int *(*)(void))loc)()[0] = libc;
+    }
     return -1;
 }
 void dm_sk_seterr(int e) { efd_err(e, e); }   // PEANUTS(upstream-candidate): a failed co-op socket call sets the C library's errno too, as the eventfds do (Linux numbers both)

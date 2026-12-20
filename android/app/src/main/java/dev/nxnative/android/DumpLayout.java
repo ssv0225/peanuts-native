@@ -170,8 +170,10 @@ public final class DumpLayout {   // PEANUTS: the library previews the same snap
             else {
                 cands.add(new File(v, "program/" + n));
                 cands.add(new File(v, "program/" + n + "/program"));
-                File[] flat = v.listFiles(f -> f.isDirectory() && f.getName().matches("program0*[1-9]\\d{0,2}") && Integer.parseInt(f.getName().substring(7)) == n);
-                if (flat != null) { java.util.Arrays.sort(flat); cands.addAll(java.util.Arrays.asList(flat)); }
+                File flat = new File(v, "program" + n);   // PEANUTS: a test dump with the program's exefs and romfs only, as it is numbered (pack_android32.py --program keeps them there)
+                if (flat.isDirectory()) cands.add(flat);
+                File[] flatN = v.listFiles(f -> f.isDirectory() && f.getName().matches("program0*[1-9]\\d{0,2}") && Integer.parseInt(f.getName().substring(7)) == n);
+                if (flatN != null) { java.util.Arrays.sort(flatN); cands.addAll(java.util.Arrays.asList(flatN)); }
             }
             for (File d : cands)
                 if (ver > best && new File(d, "exefs/main.npdm").isFile()) { best = ver; found = d; break; }
@@ -194,6 +196,22 @@ public final class DumpLayout {   // PEANUTS: the library previews the same snap
             for (File d : new File[] {new File(root(v), "control"), new File(v, "program/0/control"), new File(v, "control")})
                 if (new File(d, "control.nacp").isFile()) return d;
         return null;
+    }
+
+    /**
+     * The folder of a folder dump that carries a pack's RomFS row, a path relative to the pack's own dump (pack_android.py writes a .nup's "&lt;file&gt;.nup:program/3/update/N/romfs"):
+     * the dump's own root of the row's version folder, then the folders below it (its update folder, program/&lt;n&gt;), the last one holding the RomFS.
+     * null when the dump has no such folder
+     */
+    static File subfolder(File dump, String row) {
+        if (row == null || Direct.is(dump)) return null;
+        String p = row.replace('\\', '/');
+        int ver = p.indexOf("/update/");
+        if (ver < 0) return null;   // (a base's romfs, whose folder is the dump root's own)
+        int e = p.indexOf('/', ver + 8);
+        if (e < 0) return null;
+        File d = new File(new File(dump, "updates/" + p.substring(ver + 8, e)), p.substring(e + 1));
+        return d.isDirectory() ? d : null;
     }
 
     private static List<File> numbered(File parent) {

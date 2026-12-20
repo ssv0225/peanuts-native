@@ -1437,6 +1437,183 @@ int main(void) {
         }
     }
     // PEANUTS end
+    // PEANUTS begin: a uniform buffer descriptor array at a computed index marked NonUniform (vka_spv_nu_buffers)
+    {
+        size_t un = 0; char uerr[128] = "";
+        uint32_t *nu = vka_spv_nu_buffers(NU_UBO, sizeof NU_UBO / 4, &un, uerr, sizeof uerr);
+        CHECK(nu && un > sizeof NU_UBO / 4, "nu buffers marks the UBO array (%s)", uerr);
+        if (nu) {
+            int cap_shader = 0, cap_ubo = 0, decs = 0;
+            for (size_t i = 5; i < un && (nu[i] >> 16); i += nu[i] >> 16) {
+                uint32_t op = nu[i] & 0xffff;
+                if (op == 17 && nu[i + 1] == 5301) cap_shader = 1;
+                if (op == 17 && nu[i + 1] == 5306) cap_ubo = 1;
+                if (op == 71 && nu[i + 2] == 5300) decs++;
+            }
+            CHECK(cap_shader && cap_ubo, "ShaderNonUniform (%d) + UniformBufferArrayNonUniformIndexing (%d)", cap_shader, cap_ubo);
+            CHECK(decs >= 2, "the chain and the load are NonUniform (%d decorations)", decs);
+            if (val) CHECK(validate(nu, un, "nu buffers"), "patched UBO array module valid");
+            free(nu);
+        }
+        uerr[0] = 0; un = 0;
+        uint32_t *none = vka_spv_nu_buffers(SPV_TRI_VERT, sizeof SPV_TRI_VERT / 4, &un, uerr, sizeof uerr);
+        CHECK(!none && !uerr[0], "a module with no array access returns nothing and no error (%s)", uerr);
+        free(none);
+    }
+    // PEANUTS end
+    // PEANUTS begin: Hagi's layouts normalized (vka_spv_layout): a uniform block whose member 0 is mat4[2] carries ArrayStride on the member
+    // (illegal; it belongs on the array type) and MatrixStride with no orientation
+    {
+        static const uint32_t LAY_BAD[] = {
+            0x07230203u, 0x00010300u, 0x00070000u, 0x00000010u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+            0x00000000u, 0x00000001u, 0x0006000fu, 0x00000000u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00000002u,
+            0x00040005u, 0x00000001u, 0x6e69616du, 0x00000000u, 0x00040047u, 0x00000002u, 0x0000001eu, 0x00000000u,
+            0x00030047u, 0x00000003u, 0x00000002u, 0x00050048u, 0x00000003u, 0x00000000u, 0x00000023u, 0x00000000u,
+            0x00050048u, 0x00000003u, 0x00000000u, 0x00000007u, 0x00000010u, 0x00050048u, 0x00000003u, 0x00000000u,
+            0x00000006u, 0x00000040u, 0x00040047u, 0x00000004u, 0x00000022u, 0x00000000u, 0x00040047u, 0x00000004u,
+            0x00000021u, 0x00000000u, 0x00020013u, 0x00000005u, 0x00030021u, 0x00000006u, 0x00000005u, 0x00030016u,
+            0x00000007u, 0x00000020u, 0x00040017u, 0x00000008u, 0x00000007u, 0x00000004u, 0x00040018u, 0x00000009u,
+            0x00000008u, 0x00000004u, 0x00040015u, 0x0000000au, 0x00000020u, 0x00000000u, 0x0004002bu, 0x0000000au,
+            0x0000000bu, 0x00000002u, 0x0004001cu, 0x0000000cu, 0x00000009u, 0x0000000bu, 0x0003001eu, 0x00000003u,
+            0x0000000cu, 0x00040020u, 0x0000000du, 0x00000002u, 0x00000003u, 0x0004003bu, 0x0000000du, 0x00000004u,
+            0x00000002u, 0x00040020u, 0x0000000eu, 0x00000003u, 0x00000008u, 0x0004003bu, 0x0000000eu, 0x00000002u,
+            0x00000003u, 0x00050036u, 0x00000005u, 0x00000001u, 0x00000000u, 0x00000006u, 0x000200f8u, 0x0000000fu,
+            0x000100fdu, 0x00010038u,
+        };
+        size_t ln = 0; char lerr[128] = "";
+        uint32_t *fix = vka_spv_layout(LAY_BAD, sizeof LAY_BAD / 4, 0, &ln, lerr, sizeof lerr);
+        CHECK(fix && ln > sizeof LAY_BAD / 4, "layout normalization rewrites the module (%s)", lerr);
+        if (fix) {
+            int member_stride = 0, type_stride = 0, col = 0, row = 0;
+            for (size_t i = 5; i < ln && (fix[i] >> 16); i += fix[i] >> 16) {
+                uint32_t op = fix[i] & 0xffff;
+                if (op == 72 && fix[i + 3] == 6) member_stride = 1;
+                if (op == 72 && fix[i + 3] == 5) col = 1;
+                if (op == 72 && fix[i + 3] == 4) row = 1;
+                if (op == 71 && fix[i + 2] == 6 && fix[i + 1] == 0xcu && fix[i + 3] == 0x40u) type_stride = 1;
+            }
+            CHECK(!member_stride, "the member's illegal ArrayStride is gone");
+            CHECK(type_stride, "the array type carries ArrayStride 64");
+            CHECK(col && !row, "a missing matrix orientation becomes ColMajor (col %d row %d)", col, row);
+            if (val) CHECK(validate(fix, ln, "layout"), "normalized module valid");
+            free(fix);
+        }
+        lerr[0] = 0; ln = 0;
+        uint32_t *rf = vka_spv_layout(LAY_BAD, sizeof LAY_BAD / 4, 1, &ln, lerr, sizeof lerr);
+        CHECK(rf, "layout normalization with RowMajor (%s)", lerr);
+        if (rf) {
+            int row2 = 0;
+            for (size_t i = 5; i < ln && (rf[i] >> 16); i += rf[i] >> 16)
+                if ((rf[i] & 0xffff) == 72 && rf[i + 3] == 4) row2 = 1;
+            CHECK(row2, "DM_VK_GUEST_LAYOUT=row gives RowMajor");
+            free(rf);
+        }
+        lerr[0] = 0; ln = 0;
+        uint32_t *none2 = vka_spv_layout(SPV_TRI_VERT, sizeof SPV_TRI_VERT / 4, 0, &ln, lerr, sizeof lerr);
+        CHECK(!none2 && !lerr[0], "a module with no illegal layout returns nothing and no error (%s)", lerr);
+        free(none2);
+        // the two repairs apart, an orientation that is already there, and the result being stable
+        {
+            size_t n = sizeof LAY_BAD / 4;
+            uint32_t *arr_only = malloc(n * 4), *mat_only = malloc(n * 4), *with_orient = malloc((n + 4) * 4);
+            size_t an = 0, mnn = 0, won = 0;
+            for (size_t k = 0; k < 5; k++) arr_only[an++] = LAY_BAD[k], mat_only[mnn++] = LAY_BAD[k], with_orient[won++] = LAY_BAD[k];
+            for (size_t i = 5; i < n; ) {
+                size_t c = LAY_BAD[i] >> 16; uint32_t o = LAY_BAD[i] & 0xffff;
+                int is_mstride = o == 72 && c >= 5 && LAY_BAD[i + 3] == 7;
+                int is_member_stride = o == 72 && c >= 5 && LAY_BAD[i + 3] == 6;
+                if (!is_mstride) { for (size_t k = 0; k < c; k++) arr_only[an++] = LAY_BAD[i + k]; }
+                if (!is_member_stride) { for (size_t k = 0; k < c; k++) mat_only[mnn++] = LAY_BAD[i + k]; }
+                for (size_t k = 0; k < c; k++) with_orient[won++] = LAY_BAD[i + k];
+                if (is_mstride) {
+                    with_orient[won++] = 4u << 16 | 72u; with_orient[won++] = LAY_BAD[i + 1];
+                    with_orient[won++] = LAY_BAD[i + 2]; with_orient[won++] = 5u;
+                }
+                i += c;
+            }
+            uint32_t *ao = vka_spv_layout(arr_only, an, 0, &ln, lerr, sizeof lerr);
+            int a_stride = 0, a_orient = 0;
+            if (ao) for (size_t i = 5; i < ln && (ao[i] >> 16); i += ao[i] >> 16) {
+                if ((ao[i] & 0xffff) == 71 && ao[i + 2] == 6) a_stride = 1;
+                if ((ao[i] & 0xffff) == 72 && ao[i + 3] <= 5) a_orient = 1;
+            }
+            CHECK(ao && a_stride && !a_orient, "array stride alone is moved without adding an orientation (%s)", lerr);
+            free(ao);
+            lerr[0] = 0; ln = 0;
+            uint32_t *mo = vka_spv_layout(mat_only, mnn, 0, &ln, lerr, sizeof lerr);
+            int m_orient = 0, m_stride = 0;
+            if (mo) for (size_t i = 5; i < ln && (mo[i] >> 16); i += mo[i] >> 16) {
+                if ((mo[i] & 0xffff) == 72 && mo[i + 3] == 5) m_orient = 1;
+                if ((mo[i] & 0xffff) == 71 && mo[i + 2] == 6) m_stride = 1;
+            }
+            CHECK(mo && m_orient && !m_stride, "matrix stride alone gets ColMajor and no array decoration (%s)", lerr);
+            free(mo);
+            lerr[0] = 0; ln = 0;
+            uint32_t *wo = vka_spv_layout(with_orient, won, 1, &ln, lerr, sizeof lerr);
+            int row = 0, col = 0;
+            if (wo) for (size_t i = 5; i < ln && (wo[i] >> 16); i += wo[i] >> 16) {
+                if ((wo[i] & 0xffff) == 72 && wo[i + 3] == 4) row = 1;
+                if ((wo[i] & 0xffff) == 72 && wo[i + 3] == 5) col++;
+            }
+            CHECK(wo && !row && col == 1, "an orientation already in the module is kept under =row (row %d col %d)", row, col);
+            if (val && wo) CHECK(validate(wo, ln, "kept orientation"), "kept-orientation module valid");
+            free(wo);
+            lerr[0] = 0;
+            uint32_t *m1 = vka_spv_layout(LAY_BAD, sizeof LAY_BAD / 4, 0, &ln, lerr, sizeof lerr);
+            size_t m1n = ln;
+            uint32_t *m2 = m1 ? vka_spv_layout(m1, m1n, 0, &ln, lerr, sizeof lerr) : NULL;
+            CHECK(m1 && !m2, "normalizing the normalized module changes nothing (%s)", lerr);
+            free(m1); free(m2);
+            free(arr_only); free(mat_only); free(with_orient);
+        }
+        // a member beyond the old 32-member table: the repair must still land on it
+        {
+            size_t n = sizeof LAY_BAD / 4, on = 0;
+            uint32_t *big = malloc((n + 64) * 4);
+            for (size_t k = 0; k < 5; k++) big[on++] = LAY_BAD[k];
+            for (size_t i = 5; i < n; ) {
+                size_t c = LAY_BAD[i] >> 16; uint32_t o = LAY_BAD[i] & 0xffff;
+                if (o == 30) {   // the struct with 40 of the same member
+                    big[on++] = 42u << 16 | 30u; big[on++] = LAY_BAD[i + 1];
+                    for (int k = 0; k < 40; k++) big[on++] = LAY_BAD[i + 2];
+                } else if (o == 72) {   // its decorations move to member 39
+                    big[on++] = LAY_BAD[i]; big[on++] = LAY_BAD[i + 1]; big[on++] = 39u;
+                    for (size_t k = 3; k < c; k++) big[on++] = LAY_BAD[i + k];
+                } else {
+                    for (size_t k = 0; k < c; k++) big[on++] = LAY_BAD[i + k];
+                }
+                i += c;
+            }
+            char berr[128] = ""; size_t bn = 0;
+            uint32_t *bo = vka_spv_layout(big, on, 0, &bn, berr, sizeof berr);
+            int arr_stride = 0, col39 = 0, member_stride = 0;
+            if (bo) for (size_t i = 5; i < bn && (bo[i] >> 16); i += bo[i] >> 16) {
+                uint32_t o = bo[i] & 0xffff;
+                if (o == 71 && bo[i + 2] == 6) arr_stride = 1;
+                if (o == 72 && bo[i + 2] == 39 && bo[i + 3] == 5) col39 = 1;
+                if (o == 72 && bo[i + 3] == 6) member_stride = 1;
+            }
+            CHECK(bo && arr_stride && col39 && !member_stride, "member 39 is repaired (stride %d col %d member %d, %s)", arr_stride, col39, member_stride, berr);
+            free(bo); free(big);
+        }
+        // a malformed instruction is refused, not read past the end
+        {
+            uint32_t shortm[6] = {0x07230203u, 0x00010300u, 0x00070000u, 0x00000010u, 0x00000000u, 1u << 16 | 28u};
+            size_t sn = 0; char serr[128] = "";
+            CHECK(!vka_spv_layout(shortm, 6, 0, &sn, serr, sizeof serr) && serr[0], "a one-word OpTypeArray is refused (%s)", serr);
+            uint32_t *fixed = vka_spv_layout(LAY_BAD, sizeof LAY_BAD / 4, 0, &ln, serr, sizeof serr);
+            uint32_t *group = malloc((ln + 2) * 4);
+            if (fixed && group) {
+                memcpy(group, fixed, ln * 4); group[ln] = 2u << 16 | 74u; group[ln + 1] = 3u;
+                size_t gn = 0; char gerr[128] = "";
+                uint32_t *g = vka_spv_layout(group, ln + 2, 0, &gn, gerr, sizeof gerr);
+                CHECK(!g && gerr[0], "a decoration group is declined, not rewritten (%s)", gerr);
+                free(g);
+            }
+            free(group); free(fixed);
+        }
+    }
+    // PEANUTS end
     printf("t_android_spvpatch: %s%s\n", g_fail ? "FAILED" : "ok", val ? "" : " (no spirv-val: structure only)");
     return g_fail != 0;
 }

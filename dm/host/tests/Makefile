@@ -18,7 +18,7 @@ WEAK_HOST = -Wl,-U,_vka_swap_rb
 
 run: $(B)/t_touch_hist   # PEANUTS: hle_touch.c touch_history (a prerequisite of run; its line in the recipe below runs it)
 run: $(B)/t_guest_layout   # guest_layout.h, the alias region's size (a prerequisite of run; its line in the recipe below runs it)
-run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_opus_hw $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_pctl $(B)/t_sf $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_cheats
+run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture $(B)/t_oe $(B)/t_fs $(B)/t_fs_commit_list $(B)/t_thread_leak $(B)/t_fs_case $(B)/t_audio $(B)/t_output_stream $(B)/t_opus_hw $(B)/t_audio_spsc $(B)/t_swkbd $(B)/t_altstack $(B)/t_condvar $(B)/t_condvar_old $(B)/t_pollwait $(B)/t_pctl $(B)/t_sf $(B)/t_sf_a32 $(B)/t_time $(B)/t_shared_font $(B)/t_vorbis $(B)/t_vorbis_divides $(B)/t_hid $(B)/t_haptics $(B)/t_cheats
 	$(B)/t_language
 	$(B)/t_heap_size
 	$(B)/t_touch
@@ -168,6 +168,31 @@ run: $(B)/t_language $(B)/t_motion $(B)/t_heap_size $(B)/t_touch $(B)/t_gesture 
 run: $(B)/t_nro
 run: $(B)/t_pack_modules
 run: $(B)/t_game_args
+run: $(B)/t_arm32_reloc $(B)/t_arm32_guard
+run: $(B)/t_arm32_xlate $(B)/arm32_xlate
+run: $(B)/t_vka_a32
+run: vka-a32-layout
+# AArch32 translator native test: the assembly file needs ELF symbol names on Android, Mach-O names on Apple
+ANDROID_TEST := $(shell [ -n "$$ANDROID_ROOT" ] && echo 1)
+ifeq ($(ANDROID_TEST),1)
+# On Android the loader also references plat_* and the A32 Vulkan host glue (stubbed in t_arm32_reloc_arm.c); gc-sections drops the unreferenced loader functions.
+ARM32_RELOC_EXTRA = -ffunction-sections -fdata-sections -Wl,--gc-sections
+# t_arm32_xlate tests CRC32 instructions with __builtin_arm_crc32*; the NDK target needs the feature enabled.
+ARM32_XLATE_EXTRA = -march=armv8-a+crc
+ARM32_ASM = $(B)/arm32_entry_elf.S
+$(B)/arm32_entry_elf.S: ../arm32_entry.S ../../../android/host/macho_asm_to_elf.py | $(B)
+	python3 ../../../android/host/macho_asm_to_elf.py ../arm32_entry.S $@
+else
+ARM32_ASM = ../arm32_entry.S
+endif
+$(B)/t_arm32_reloc: t_arm32_reloc.c t_arm32_reloc_arm.c ../loader.c ../dm.h ../hle.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format -Wno-deprecated-declarations $(ARM32_RELOC_EXTRA) -I.. $(GINC) -o $@ t_arm32_reloc.c t_arm32_reloc_arm.c
+$(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
+	$(CLANG) -O2 -Wall -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
+# The test runs the translator as a child process (arm32_xlate), so a translator change must rebuild that program; without
+# this dependency a rebuilt test kept spawning a stale arm32_xlate and passed or failed on old codegen.
+$(B)/t_arm32_xlate: t_arm32_xlate.c $(ARM32_ASM) ../arm32.h $(B)/arm32_xlate | $(B)
+	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format $(ARM32_XLATE_EXTRA) -I.. -o $@ t_arm32_xlate.c $(ARM32_ASM)
 run: $(B)/t_symbols
 $(B)/t_symbols: t_symbols.c ../hle.c ../loader.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_symbols.c
@@ -331,6 +356,18 @@ $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
 $(B)/t_sf: t_sf.c ../hle_sf.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_sf.c
+# AArch32 HIPC request/response path of hle_sf.c (32-bit descriptor addresses and reply special header)
+$(B)/t_sf_a32: t_sf_a32.c ../hle_sf.c ../hle.h ../dm.h ../arm32.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function $(if $(filter Linux,$(shell uname -s)),$(PN_ASIF) -D_GNU_SOURCE -lpthread) -I.. $(GINC) -o $@ t_sf_a32.c
+.PHONY: sf-a32
+sf-a32: $(B)/t_sf_a32
+	$(B)/t_sf_a32
+# AArch32 guest-window mapping test for dm/host/arm32_range.c (arm32_ptr_checked asks it before converting a pointer)
+$(B)/t_arm32_guard: t_arm32_guard.c ../arm32_range.c ../arm32.h | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_arm32_guard.c ../arm32_range.c
+.PHONY: arm32-guard
+arm32-guard: $(B)/t_arm32_guard
+	$(B)/t_arm32_guard
 $(B)/t_shared_font: t_shared_font.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_shared_font.c
 run: $(B)/t_nv
