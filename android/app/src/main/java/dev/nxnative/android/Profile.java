@@ -575,6 +575,11 @@ final class Profile {
         return all;
     }
 
+    /** The games this APK runs, as the JVM tests need them: those of a table of their own (NupJvmTest), the APK's own when the test is over */
+    static synchronized void setAll(List<Profile> ps) {
+        all = ps;
+    }
+
     // PEANUTS begin: which of the merged table's games the APK's own table lacks (a build kit added it: Kits.overlay). The APK's table is read here on purpose,
     // as the one list of what this APK itself carries; everything else reads the merged table (all)
     static List<Profile> kitAdded(List<Profile> merged, String apkTable) {

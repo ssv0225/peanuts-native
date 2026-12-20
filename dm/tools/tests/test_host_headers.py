@@ -39,9 +39,11 @@ class HostHeaders(unittest.TestCase):
         self.assertIn('COMMAND ${Python3_EXECUTABLE} ${ROOT}/dm/tools/gen_arm32_bridges.py ${ARM32_BRIDGES_H}', cmake)
         self.assertIn('target_include_directories(${tgt} PRIVATE ${GEN}/${game} ${GEN}', cmake)
 
-    def test_mac_makefile_leaves_out_android_only_arm32_backend(self):
-        mk = (REPO / 'dm/host/Makefile').read_text()
-        self.assertIn('$(sort $(filter-out hle_arm32.c,$(wildcard hle_*.c)))', mk)
+    def test_arm32_backend_is_built_by_the_android_cmake(self):
+        # The Mac Makefile's rules went when the Mac host did; the Android host globs dm/host/*.c, so hle_arm32.c is in the build there
+        cmake = (REPO / 'android/host/CMakeLists.txt').read_text()
+        self.assertIn('file(GLOB HOST_C CONFIGURE_DEPENDS ${HOST}/*.c)', cmake)
+        self.assertTrue((REPO / 'dm/host/hle_arm32.c').is_file())
 
     def test_tests_makefile_builds_translator_from_tools_directory(self):
         mk = (REPO / 'dm/host/tests/Makefile').read_text()

@@ -135,15 +135,15 @@ Adapter limits and open decisions: enabling Galaxy requires a `guest_vulkan` row
 
 ## Found on this game
 
-- [A large AArch32 module set overflows the fixed module region](../../../docs/reference/arm.md#a-large-aarch32-module-set-overflows-the-fixed-module-region) (measured layout, mirror region and `arm32_layout_compute`).
-- [AArch32 HLE bridges are missing for generated hook forms](../../../docs/reference/arm.md#aarch32-hle-bridges-are-missing-for-generated-hook-forms) (`HLE_FORCE_BIG`, literal reasons, pointer-to-pointer classification, manual NNV allocator symbols).
-- [AArch32 bridges need 32-bit handle, pointer and structure conversions](../../../docs/reference/arm.md#aarch32-bridges-need-32-bit-handle-pointer-and-structure-conversions) (EGL opaque tokens, ABI conversions and marshaller checks).
-- [AArch32 SVC memory and info results need 32-bit layout conversion](../../../docs/reference/arm.md#aarch32-svc-memory-and-info-results-need-32-bit-layout-conversion) (`QueryMemory` regions and `GetInfo` pointer conversion).
-- [AArch32 HIPC requests and compound-handle replies need 32-bit descriptor addresses](../../../docs/reference/arm.md#aarch32-hipc-requests-and-compound-handle-replies-need-32-bit-descriptor-addresses) (descriptor pointer conversion and reply alignment).
-- [AArch32 translated threads need reverse mapping and 32-bit ThreadContext capture](../../../docs/reference/arm.md#aarch32-translated-threads-need-reverse-mapping-and-32-bit-threadcontext-capture) (pause, SVC wrap and 0x158-byte context).
-- [AArch32 audio layouts must be verified from the AArch32 SDK](../../../docs/reference/arm.md#aarch32-audio-layouts-must-be-verified-from-the-aarch32-sdk) (`AudioOutBuffer` fields and renderer probes, fail-closed Span).
-- [The surface contract is the VI layer, not the driver's](../../../docs/reference/rendering.md#the-surface-contract-is-the-vi-layer-not-the-drivers-guest-vulkan): on this path the four AArch32 surface queries still forward the phone driver's answers rather than the VI layer's contract, which the 64-bit adapter answers.
-- [AArch32 guest Vulkan needs the ILP32 adapter and the profile's guest_vulkan row](../../../docs/reference/arm.md#aarch32-guest-vulkan-needs-the-ilp32-adapter-and-the-profiles-guest_vulkan-row) (99 imports, mapped-memory broker, handle lifecycles and gating).
+- [A large AArch32 module set overflows the fixed module region](../../../peanuts-docs/reference/arm.md#a-large-aarch32-module-set-overflows-the-fixed-module-region) (measured layout, mirror region and `arm32_layout_compute`).
+- [AArch32 HLE bridges are missing for generated hook forms](../../../peanuts-docs/reference/arm.md#aarch32-hle-bridges-are-missing-for-generated-hook-forms) (`HLE_FORCE_BIG`, literal reasons, pointer-to-pointer classification, manual NNV allocator symbols).
+- [AArch32 bridges need 32-bit handle, pointer and structure conversions](../../../peanuts-docs/reference/arm.md#aarch32-bridges-need-32-bit-handle-pointer-and-structure-conversions) (EGL opaque tokens, ABI conversions and marshaller checks).
+- [AArch32 SVC memory and info results need 32-bit layout conversion](../../../peanuts-docs/reference/arm.md#aarch32-svc-memory-and-info-results-need-32-bit-layout-conversion) (`QueryMemory` regions and `GetInfo` pointer conversion).
+- [AArch32 HIPC requests and compound-handle replies need 32-bit descriptor addresses](../../../peanuts-docs/reference/arm.md#aarch32-hipc-requests-and-compound-handle-replies-need-32-bit-descriptor-addresses) (descriptor pointer conversion and reply alignment).
+- [AArch32 translated threads need reverse mapping and 32-bit ThreadContext capture](../../../peanuts-docs/reference/arm.md#aarch32-translated-threads-need-reverse-mapping-and-32-bit-threadcontext-capture) (pause, SVC wrap and 0x158-byte context).
+- [AArch32 audio layouts must be verified from the AArch32 SDK](../../../peanuts-docs/reference/arm.md#aarch32-audio-layouts-must-be-verified-from-the-aarch32-sdk) (`AudioOutBuffer` fields and renderer probes, fail-closed Span).
+- [The surface contract is the VI layer, not the driver's](../../../peanuts-docs/reference/rendering.md#the-surface-contract-is-the-vi-layer-not-the-drivers-guest-vulkan): on this path the four AArch32 surface queries still forward the phone driver's answers rather than the VI layer's contract, which the 64-bit adapter answers.
+- [AArch32 guest Vulkan needs the ILP32 adapter and the profile's guest_vulkan row](../../../peanuts-docs/reference/arm.md#aarch32-guest-vulkan-needs-the-ilp32-adapter-and-the-profiles-guest_vulkan-row) (99 imports, mapped-memory broker, handle lifecycles and gating).
 
 ## Remaining issues
 

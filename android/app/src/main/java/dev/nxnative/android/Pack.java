@@ -21,6 +21,7 @@ final class Pack {
     final String romfsRel;
     final String shadersRel;   // the shader library's path in the pack (its "shaders" row), null when the pack has none
     final boolean simulated;   // made by the on-device flow's simulated engine (FakeEngine): a placeholder, never started
+    final boolean arch32;      // AArch32 prototype pack: AArch32 modules (main.bin, .tr.bin, .tr.idx, .fixups.tsv), never the A64 rewriter's outputs
     final Map<Integer, String> aoc = new LinkedHashMap<>();   // DLC index → its RomFS folder inside the game folder (a .nup game: <name>.nup:addon/<tid>/romfs beside it)
     final String[] modules;   // the profile's modules, rewritten in the pack
     final List<String> builds;   // "main=<build ID>" rows: the NSO builds the code was rewritten from (PackCheck.build)
@@ -71,9 +72,17 @@ final class Pack {
             String[] c = v.split("\t", 2);
             if (c.length == 2) aoc.put(Integer.parseInt(c[0]), c[1]);
         }
+        List<String> ar = rows.get("arch");
+        String arch = ar == null || ar.isEmpty() ? "64" : ar.get(0).trim();
+        if (!arch.equals("64") && !arch.equals("32")) throw new IOException("pack arch " + arch + ", this launcher reads 32 or 64");
+        arch32 = arch.equals("32");
         modules = one(rows, "modules").split(" ");
-        for (String m : modules)
-            if (!new File(dir, m + ".patched.bin").isFile()) throw new IOException("the pack has no " + m + ".patched.bin");
+        for (String m : modules) {
+            if (arch32) {
+                for (String ext : new String[] { ".bin", ".tr.bin", ".tr.idx", ".fixups.tsv" })
+                    if (!new File(dir, m + ext).isFile()) throw new IOException("the AArch32 pack has no " + m + ext);
+            } else if (!new File(dir, m + ".patched.bin").isFile()) throw new IOException("the pack has no " + m + ".patched.bin");
+        }
         builds = rows.getOrDefault("build", List.of());
         List<String> pk = rows.get("packer");
         packer = pk == null || pk.isEmpty() ? "" : pk.get(0);
@@ -272,6 +281,7 @@ final class Pack {
 
     /** Why the game (titleId) would draw nothing with this pack folder, in one sentence; null when it has this APK's shader library built from that game's profile */
     static String libraryProblem(File dir, String titleId) {
+        try { if (read(dir).arch32) return null; } catch (IOException e) { /* let the caller report the unreadable pack */ }   // AArch32 prototype packs have no translated shader library yet
         Profile prof = Profile.of(titleId);
         if (guestVulkan(titleId)) return embeddedShaders(dir, prof);  // PEANUTS: do not accept an unrelated shader library.
         String kit = keptInputs(dir), inputs = kit != null ? kit : prof == null ? "unknown" : prof.shaderInputs;   // PEANUTS: those of the build kit the pack was built with
