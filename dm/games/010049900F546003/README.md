@@ -153,3 +153,61 @@ Adapter limits and open decisions: enabling Galaxy requires a `guest_vulkan` row
 - Determine Hagi runtime code-generation behavior (`JitFastPath`, `Patch`) and where the absent `data/boot/boot.elf` and Wii disc image come from.
 - Add layout slack or a pre-scan for runtime-mapped AArch32 NROs; keep BSS sparse and lazily committed and budget committed memory.
 - Test and real-code gate: the synthetic tests and central host build are local checks only; no real game code has executed these A32 paths and no Thor or device validation on the system driver and Turnip has been made (validation is paused). Launcher pack-install and run validation also has not been done.
+
+## Bring-up on the Thor (AArch32 prototype)
+
+Current state, measured on the test app `dev.nxnative.android.mario3d`:
+
+- The collection `.nup` plays in place: the pack's `romfs_program` rows of a `.nup` game resolve to `<the
+  .nup>:program/3/update/393216/romfs`, the host mounts it (`fs NUP ...: 2408 entries`) and
+  `Pack.playableIdOf` gives the card program 3's ID (`Pack.programIdOf` reads each package's `main.npdm`).
+  No extracted RomFS is needed on the phone.
+- `nnMain` runs: the heap layout (address space type 2, `addr_space 2`), the save mount, `nvn::InitializeGraphics`,
+  HID and `oe::SetFocusHandlingMode` all pass; the 32 SVCs inside `nnMain` return without a `[RED]` line.
+- The game then aborts in its own startup: `nnMain` (`main+0x459aa8`) runs Hagi's application `main`
+  object (`main+0x67779c` `blx r2`), which reaches `main+0x67ca98`, a no-argument SDK error veneer that
+  traps with `nn::Result` `0x097b2ad1` (module 209, the SDK's own). The frame chain at the trap (the
+  host prints it, `arm32_dump_guest`) is `0x67ca9c -> 0x67b8c4 -> 0x486c38 -> 0x6777a0 -> 0x67a608 ->
+  0x459aa8 -> sdk+0xdac48`.
+- The application's init aborts there, which is why not one file under `data/` is opened yet. The cause
+  is open: the veneer's slot at `main+0x4838c8` still holds its own instruction, so its value is stale,
+  and `main+0x67ca7c` takes the veneer branch when its own call returns 0 (Ghidra on
+  `main+0x67ca48`/`main+0x4838c8` is the next step).
+- Not started: host serving of the AArch32 imports from `sdk.bin` (the host's own bridges cover `sdk`'s
+  imports, so a service reached through a null object fails in the SDK's own bookkeeping first), the
+  `nn::diag::Log()` sink, and the shader library (`[RED] vk: no shader library ... nothing is drawn`).
+
+## Upstream: Galaxy's startup assert and the guest Vulkan gate
+
+Upstream Peanuts ships Galaxy as a game of its own, `010099C022B96000` (base + 1.3.1, main
+`9d08cadcbcc1cea428381745291f8bc2`), and its note (`dm/games/010099C022B96000/README.md`) records this
+game's first startup failure and its fix: the game draws with Vulkan through Hagi, not NVN, and before it
+makes a swapchain it checks the surface against what a VI surface reports, asserting at `main+0x4d26e0`
+when the surface does not list `preTransform` INHERIT (the phone's Android surface offers INHERIT only).
+The fix is the `guest_vulkan` gate: the game's own `vk*` code goes to the phone's driver through
+`dm/gfx/vk_android/vka_guest.c` instead of the NVN replay, and the guest surface limits are made to look
+like a Switch's (upstream #1290, #2818; profiles #2181/#2822). Nightly changes were also needed (pipeline
+database, short sleeps, `InitializeTouchScreen(int, int)`, `vi::SetLayerCrop` crop).
+
+For the collection build (`010049900F546003`, program 3, main `1f1cb275438e7b0fc6bb2b3ccc7edc77`) this
+profile has no `guest_vulkan` row, so `vka_a32_host.c` logs `arm32 guest Vulkan: disabled` and the game's
+`vk*` imports stay on the generic path. The abort here (`nnMain` -> Hagi application `main` -> `main+0x67ca98`)
+is therefore the expected first-Vulkan failure of a Hagi build without the gate, not a missing SFC service:
+`main+0x67ca84` builds the failure as `0x8000000 | (209 << 21) | 0x7b2ad1` (module 209, `0x7b2ad1`).
+
+Set: `game.tsv` now has `guest_vulkan 1f1cb275438e7b0fc6bb2b3ccc7edc77` (the launcher's `vulkan:<build>`
+input and `Pack.embeddedShaders` accept it). Runs on the Thor with the gate:
+
+- The AArch32 adapter is enabled (`arm32 guest Vulkan: AArch32 adapter enabled`), the loader opens, the
+  guest's `vkCreateInstance` asks for `VK_LAYER_NN_vi_swapchain` (dropped: the host maps VI surfaces
+  itself) and gets `VK_SUCCESS`, and the instance's functions resolve.
+- `vkGetInstanceProcAddr(global) vkEnumerateInstanceVersion` first reached the Android loader's trampoline
+  as NULL and the loader dereferenced it (`libvulkan.so+0x1f11c`); the adapter now answers that name with
+  the host's global entry (`vka_a32.c`, h_vkGetInstanceProcAddr), as the KHR aliases of core instance
+  functions already went to their core token.
+- The guest then stops at `main+0x67f6c4 lr` with `r1 = 0xf0e5dc94` (a 64-bit pointer cut to 32 bits, no
+  Thumb bit): a 32-bit module holds SDK function pointers in 32-bit words (`sdk+0x106a10`), so a 64-bit
+  host address cannot be stored there. The guest-surface contract (#2818's INHERIT transform) is already
+  answered for this path (`vka_guest.c`, the VI capabilities), so the next host work is how an AArch32
+  guest addresses called API entries: a table inside the 4 GiB guest window (as `arm32_hle_register`
+  does with `ARM32_HLE_BASE`) or a thunk the guest can call, not the host pointer itself.
