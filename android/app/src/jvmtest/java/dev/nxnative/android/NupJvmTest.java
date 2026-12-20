@@ -213,6 +213,38 @@ public final class NupJvmTest {
         Map<Integer, String> rp = p.romfsProgramPaths(file);
         check(p.program == 2 && rp.size() == 2 && rp.get(0).equals(abs + ":update/458752/romfs") && rp.get(2).equals(abs + ":program/2/update/458752/romfs"),
                 "multi: romfsProgramPaths on a .nup: " + rp);
+        // PEANUTS: a program pack plays a multi-program .nup where it is: its card is program 2's (the package's own title ID), not the file's program 0
+        String program2 = String.format("%016X", id + 2);
+        List<Profile> saved = Profile.all();
+        try {
+            Profile.setAll(Profile.parse(TID));
+            check(Pack.playableIdOf(file).equals(TID), "multi: playableIdOf is the file's own program 0");
+            // The fixture's main.npdm is not an ACI0: program 2's package is known by its selector, the file's own ID with 2 in its low byte
+            Profile.setAll(Profile.parse(TID + "\n" + program2 + "\tProgram 2\t1\t\tabcdef012345\t458752 main=aa"));
+            check(Pack.playableIdOf(file).equals(program2), "multi: a package without an ACI0 main.npdm: the card is its program's: " + Pack.playableIdOf(file));
+            // As on a console, and as Galaxy's collection .nup is: program 2's main.npdm carries program 2's ID (the record's own title ID is not read)
+            File own = new File(t, "own");
+            new ProcessBuilder("cp", "-a", d.getPath() + "/.", own.getPath()).inheritIO().start().waitFor();
+            write(new File(own, "updates/458752/program/2/exefs/main.npdm"), npdm(id + 2, 0));
+            File own_file = pack(repo, own, new File(t, "multi2.nup"), "python3", true);
+            check(Pack.playableIdOf(own_file).equals(program2), "multi: playableIdOf of a .nup that holds this APK's program 2: " + Pack.playableIdOf(own_file));
+            // Galaxy's collection .nup: each program's main.npdm says that program's ID, so the path of the program's package does not matter
+            File cross = new File(own, "updates/458752/program/2/exefs/main.npdm");
+            write(new File(own, "updates/458752/program/3/exefs/main.npdm"), bytes(cross));
+            File cross_file = pack(repo, own, new File(t, "multi3.nup"), "python3", true);
+            check(Pack.playableIdOf(cross_file).equals(program2), "multi: a package whose main.npdm is another program's: the card is that program's: " + Pack.playableIdOf(cross_file));
+            File pdir2 = new File(t, "pack-multi2");
+            write(new File(pdir2, "pack.tsv"), ("format\t1\ntarget\tandroid\ntitle_id\t" + TID + "\nname\tGame\nversion\t458752\nprogram\t2\napplication\t" + TID
+                    + "\nromfs_program\t0\tmulti2.nup:update/458752/romfs\nromfs_program\t2\tmulti2.nup:program/2/update/458752/romfs\n"
+                    + "romfs\tmulti2.nup:program/2/update/458752/romfs\nmodules\tmain\nbuild\tmain=aa\n").getBytes(StandardCharsets.UTF_8));
+            write(new File(pdir2, "main.patched.bin"), new byte[1]);
+            Map<Integer, String> rp2 = Pack.read(pdir2).romfsProgramPaths(own_file);
+            check(rp2.get(0) != null && rp2.get(0).equals(own_file.getAbsolutePath() + ":update/458752/romfs")
+                    && rp2.get(2) != null && rp2.get(2).equals(own_file.getAbsolutePath() + ":program/2/update/458752/romfs"),
+                    "multi: a program pack's RomFS on the .nup itself: " + rp2);
+        } finally {
+            Profile.setAll(saved);
+        }
         BuildCheck.Mod mod = BuildCheck.mod(file, "program/2", "main");
         byte[] want = bytes(new File(d, "updates/458752/program/2/exefs/main"));
         check(mod.error == null && mod.exists() && mod.label.equals("program/2/update/458752/exefs/main")
@@ -385,6 +417,15 @@ public final class NupJvmTest {
         return p;
     }
 
+    /** packDir with rows after the aoc rows: a program pack's program, application and romfs_program rows */
+    static File packDirRows(File t, String name, String romfs, String rows) throws IOException {
+        File p = new File(t, name);
+        write(new File(p, "main.patched.bin"), new byte[1]);
+        write(new File(p, "pack.tsv"), ("format\t1\ntarget\tandroid\ntitle_id\t" + TID + "\nname\tGame\nversion\t458752\nromfs\t" + romfs + "\nmodules\tmain\n"
+                + rows).getBytes(StandardCharsets.UTF_8));
+        return p;
+    }
+
     static void packRows(File nup, File t) throws IOException {
         String abs = nup.getAbsolutePath(), tag = nup.getName() + ": ";
         Pack p = Pack.read(packDir(t, "pack-nup", nup.getName() + ":update/458752/romfs", "1\t" + nup.getName() + ":addon/" + AOC + "/romfs"));
@@ -475,6 +516,15 @@ public final class NupJvmTest {
         // a pack made from a .nup, used with the folder: the folder's own RomFS (Pack.romfs falls back), no aoc link
         p = Pack.read(packDir(t, "pack-fold2", "game.nup:update/458752/romfs", "1\tgame.nup:addon/" + AOC + "/romfs"));
         check(p.romfsPath(g).equals(new File(g, "updates/458752/romfs").getPath()) && p.aocLinks(g).isEmpty(), "a .nup pack with a folder: " + p.romfsPath(g));
+        // a program pack made from a collection .nup, used with a folder dump: the dump's own folders, never the .nup's rows (programDir finds the
+        // program's folder in the dump, DumpLayout.programDir)
+        File m = new File(t, "TestDump");
+        write(new File(m, "exefs/main.npdm"), npdm(Long.parseUnsignedLong(TID, 16), 0));
+        write(new File(m, "updates/458752/program/3/romfs/hagi.config"), new byte[] {1});
+        p = Pack.read(packDirRows(t, "pack-prog3", "G.nup:program/3/update/458752/romfs", "program\t3\napplication\t" + TID
+                + "\nromfs_program\t0\tG.nup:update/458752/romfs\nromfs_program\t3\tG.nup:program/3/update/458752/romfs"));
+        check(p.romfsProgramPaths(m).isEmpty(), "a .nup pack with a folder dump of program 3 alone: no DM_ROMFS_PROGRAM rows (" + p.romfsProgramPaths(m) + ")");
+        check(DumpLayout.subfolder(m, "G.nup:program/3/update/458752/romfs") == null, "a row whose folder the dump does not have: none");
     }
 
     /** Pack.makeAocLinks: an earlier run's entries go, each link is made (the target mapped), a link that cannot be made is a line, never dropped */
