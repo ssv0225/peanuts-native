@@ -505,14 +505,25 @@ int main(int argc, char **argv) {
             assert(!g_last_fb_word);
             assert(ctx.r[1] == 0x10000800u + 4u * 4u); // four 32-bit elements, in order
             assert(!memcmp(g_guest32_base + 0x10000800u, lane_vals, sizeof lane_vals));
-            // Lane 1 of the same registers is the second 32-bit word of each d register.
-            static const uint32_t vst4_l1[] = { 0xf4810b1d, 0xe12fff1e }; // vst4.32 {d0[1], d1[1], d2[1], d3[1]}, [r1]!  (bit 4 = lane)
+            // Lane 1 of the same registers: bit 7 selects the lane (bit 4 is only an alignment hint, so 0xf4810b1d would be
+            // lane 0 with an alignment qualifier and would pass on the lane-0 values left in memory).
+            static const uint32_t vst4_l1[] = { 0xf4810b8d, 0xe12fff1e }; // vst4.32 {d0[1], d1[1], d2[1], d3[1]}, [r1]!
             ctx.r[1] = 0x10000900u;
             run_arm32_prog(vst4_l1, 2, &ctx, 0x00400000u);
             assert(!g_last_fb_word);
             assert(ctx.r[1] == 0x10000900u + 4u * 4u);
             const uint32_t lane1[] = { 0xAAAAu, 0xBBBBu, 0xCCCCu, 0xDDDDu };
             assert(!memcmp(g_guest32_base + 0x10000900u, lane1, sizeof lane1));
+            // Bit 6 is a register stride of two: {d0, d2, d4, d6} instead of four consecutive registers.
+            static const uint32_t vst4_stride[] = { 0xf4810b4d, 0xe12fff1e }; // vst4.32 {d0[0], d2[0], d4[0], d6[0]}, [r1]!
+            // Distinct value per source register, so a wrong stride cannot pass: d0=q0.lo, d2=q1.lo, d4=q2.lo, d6=q3.lo.
+            const uint32_t stride_out[] = { 0x5100u, 0x5200u, 0x5300u, 0x5400u };
+            for (int i = 0; i < 4; i++) memcpy(ctx.v + i * 16, &stride_out[i], 4);
+            ctx.r[1] = 0x10000A00u;
+            run_arm32_prog(vst4_stride, 2, &ctx, 0x00400000u);
+            assert(!g_last_fb_word);
+            assert(ctx.r[1] == 0x10000A00u + 4u * 4u);
+            assert(!memcmp(g_guest32_base + 0x10000A00u, stride_out, sizeof stride_out));
             g_last_fb_word = 0;
         }
         // VADDL / VSUBL (Galaxy main+0x5238bc): a widening add/sub of two byte vectors into halfwords. ctx.v is q based,
@@ -595,27 +606,91 @@ int main(int argc, char **argv) {
                     assert(a.v[i] == want);
                 }
             }
-            // ARMv8-A AES (Galaxy main+0x5e4924): four AESE then four AESMC, cipher round. FIPS-197 AES-128 test vector:
-            // plaintext 00112233445566778899aabbccddeeff with key 000102...0f gives ciphertext 69c4e0d86a7b0430d8cdb78070b4c55a.
+            // VABAL and the signed spellings of the long family: VABAL accumulates into an existing wide destination, and a
+            // signed form sign-extends its narrow source, so a wrong U bit or a zero-extend would both show here.
             {
-                static const uint8_t pt[16] = { 0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff };
-                static const uint8_t key[16] = { 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f };
-                static const uint8_t want[16] = { 0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a };
-                // The round key is fixed here (the game derives it); this checks the instruction, not a key schedule.
-                arm32_ctx_t k = {0};
-                k.r[13] = 0x10080000u;
-                memcpy(k.v + 0 * 16, pt, 16);    // q0 = state
-                memcpy(k.v + 1 * 16, key, 16);   // q1 = round key stand-in
-                static const uint32_t prog[] = {
-                    0xf3b00301, // aese.8 q0, q1
-                    0xf3b00380, // aesmc.8 q0, q0
-                    0xe12fff1e,
+                struct { uint32_t insn; const char *name; } cases[] = {
+                    { 0xf3840502u, "vabal.u8" }, { 0xf2840502u, "vabal.s8" },
+                    { 0xf2840002u, "vaddl.s8" }, { 0xf2840202u, "vsubl.s8" }, { 0xf2840702u, "vabdl.s8" },
                 };
-                g_last_fb_word = 0;
-                run_arm32_prog(prog, 3, &k, 0x00400000u);
-                assert(!g_last_fb_word);
-                assert(memcmp(k.v, pt, 16) != 0);       // the round changed the state
-                assert(memcmp(k.v, &want, 16) != 0);    // and it is not a no-op copy of either input
+                // lanes -1 and -2 (%256 = 255, 254) exercise sign extension; d2 lanes are 1 and 2.
+                const uint8_t sn[8] = { 255, 254, 3, 4, 5, 6, 7, 8 };
+                const uint8_t sm[8] = { 1, 2, 1, 2, 1, 2, 1, 2 };
+                const uint16_t acc[8] = { 100, 200, 300, 400, 500, 600, 700, 800 };
+                for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+                    arm32_ctx_t x = {0};
+                    x.r[13] = 0x10080000u;
+                    // q0 is the wide destination (accumulator for vabal, result for the others); the narrow sources are
+                    // d4 (low half of q2) and d2 (low half of q1), so the accumulator and the sources never alias.
+                    memcpy(x.v + 0, acc, sizeof acc);
+                    memcpy(x.v + 32, sn, sizeof sn);
+                    memcpy(x.v + 16, sm, sizeof sm);
+                    g_last_fb_word = 0;
+                    { const uint32_t p[] = { cases[c].insn, 0xe12fff1e }; run_arm32_prog(p, 2, &x, 0x00400000u); }
+                    assert(!g_last_fb_word);
+                    const uint16_t *o = (const uint16_t *)x.v;
+                    for (int i = 0; i < 4; i++) {
+                        int a = (int8_t)sn[i], b = (int8_t)sm[i];
+                        int want;
+                        // unsigned vabal reads u8 sources; the signed ones sign-extend, so 255 is -1 there.
+                        int ua = (cases[c].insn == 0xf3840502u) ? sn[i] : a;
+                        int ub = (cases[c].insn == 0xf3840502u) ? sm[i] : b;
+                        int diff = ua > ub ? ua - ub : ub - ua;
+                        if (cases[c].insn == 0xf3840502u || cases[c].insn == 0xf2840502u) want = acc[i] + diff;  // vabal accumulates
+                        else if (cases[c].insn == 0xf2840002u) want = (int16_t)(a + b);
+                        else if (cases[c].insn == 0xf2840202u) want = (int16_t)(a - b);
+                        else want = (int16_t)diff;                                                          // vabdl.s8
+                        assert(o[i] == (uint16_t)want);
+                    }
+                }
+            }
+            // ARMv8-A AES (Galaxy main+0x5e4924: four AESE then four AESMC). Byte-exact against the ARM operation order:
+            // AESE = SubBytes(ShiftRows(Qd xor Qm)); AESMC = MixColumns(its input); AESIMC = InvMixColumns(its input). Each
+            // case puts the input in a register distinct from the destination, which starts zeroed, so a wrong source
+            // register cannot pass. The vectors are the FIPS-197 state 00010203..0f and its one-round products.
+            {
+                static const uint8_t fips[16] = { 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,
+                                                  0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f };
+                // AESE(fips, zero key): SubBytes(ShiftRows(fips)).
+                static const uint8_t want_aese[16] = { 0x63,0x6b,0x67,0x76,0xf2,0x01,0xab,0x7b,
+                                                       0x30,0xd7,0x77,0xc5,0xfe,0x7c,0x6f,0x2b };
+                // MixColumns(fips).
+                static const uint8_t want_aesmc[16] = { 0x02,0x07,0x00,0x05,0x06,0x03,0x04,0x01,
+                                                        0x0a,0x0f,0x08,0x0d,0x0e,0x0b,0x0c,0x09 };
+                // InvMixColumns(fips).
+                static const uint8_t want_aesimc[16] = { 0x0a,0x0f,0x08,0x0d,0x0e,0x0b,0x0c,0x09,
+                                                         0x02,0x07,0x00,0x05,0x06,0x03,0x04,0x01 };
+                struct { uint32_t insn; int qd, qm; const uint8_t *want; const char *name; } aes[] = {
+                    { 0xf3f0a382u, 13, 1,  want_aesmc,  "aesmc q13, q1" },   // the game's main+0x5e4948: qd != qm
+                    { 0xf3b0232au, 1, 13,  want_aese,   "aese  q1, q13" },   // the game's main+0x5e4924
+                    { 0xf3b023aau, 1, 13,  want_aesmc,  "aesmc q1, q13" },
+                    { 0xf3b023eau, 1, 13,  want_aesimc, "aesimc q1, q13" },
+                    { 0xf3b0236au, 1, 13,  NULL,        "aesd  q1, q13" },   // AESD: translation and operand selection only
+                };
+                for (size_t t = 0; t < sizeof aes / sizeof aes[0]; t++) {
+                    arm32_ctx_t x = {0};
+                    x.r[13] = 0x10080000u;
+                    // AESE/AESD read both operands (state in Qd, round key in Qm, here a zero key); AESMC/AESIMC read only
+                    // Qm. The unused register stays zero, so a case that reads the wrong one produces the wrong bytes.
+                    memset(x.v, 0, sizeof x.v);
+                    if (aes[t].insn == 0xf3b0232au || aes[t].insn == 0xf3b0236au) memcpy(x.v + 16 * aes[t].qd, fips, 16);
+                    else memcpy(x.v + 16 * aes[t].qm, fips, 16);
+                    g_last_fb_word = 0;
+                    { const uint32_t p[] = { aes[t].insn, 0xe12fff1e }; run_arm32_prog(p, 2, &x, 0x00400000u); }
+                    assert(!g_last_fb_word);
+                    if (aes[t].want) {
+                        assert(!memcmp(x.v + 16 * aes[t].qd, aes[t].want, 16));
+                    } else {
+                        assert(memcmp(x.v + 16 * aes[t].qd, fips, 16) != 0);   // it wrote the destination
+                    }
+                    // The source is untouched, so a destination/source mix-up fails above rather than passing.
+                    if (aes[t].insn == 0xf3b0232au || aes[t].insn == 0xf3b0236au) {
+                        static const uint8_t zero[16] = { 0 };
+                        assert(!memcmp(x.v + 16 * aes[t].qm, zero, 16));
+                    } else {
+                        assert(!memcmp(x.v + 16 * aes[t].qm, fips, 16));
+                    }
+                }
             }
             // VABA adds the difference to the existing destination.
             const uint8_t acc8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };

@@ -960,18 +960,25 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
-            // Single lane of 2, 3 or 4 registers, 32-bit lanes only: op8_11 = 8 + count moves lane `(w >> 4) & 1` of
-            // d(vd), d(vd+1), ... (A7.7.243 VST2/VST3/VST4 single element from one lane). AArch64 has no such form, so each
-            // lane is extracted with UMOV and stored as one 32-bit word; the writeback is the element size, not the stride.
-            if (op8_11 >= 0x8 && op8_11 <= 0xB && ((w >> 6) & 3u) == 0) {
-                int count = (int)op8_11 - 7, lane = (int)((w >> 4) & 1);
-                if (vd + (count - 1) >= 32) return 0;
+            // Single lane of 2, 3 or 4 registers, 32-bit lanes only (A7.7.243 VST2/VST3/VST4 single element from one lane):
+            // op8_11 = 8 + count, bit 7 selects the 32-bit lane (0 or 1), bit 6 the register stride (1, or 2 for the
+            // {d0, d2, d4, d6} lists). Bit 4 is only an alignment hint on the address and does not select a lane. AArch64 has
+            // no such form, so each lane is extracted with UMOV and stored as one 32-bit word; an immediate writeback advances
+            // by the bytes transferred (count * 4), a register writeback adds Rm.
+            if (op8_11 >= 0x8 && op8_11 <= 0xB) {
+                int count = (int)op8_11 - 7, lane = (int)((w >> 7) & 1), stride = ((w >> 6) & 1) ? 2 : 1;
+                // Alignment (bits 5:4) is an address hint with a per-count set of legal values. Any other value is an
+                // undefined encoding, so it falls back rather than being given this form's meaning.
+                static const uint8_t align_ok[5] = { 0, 0x9 /* 0,3 */, 0x3 /* 0,1 */, 0x1 /* 0 */, 0x7 /* 0,1,2 */ };
+                if (!(align_ok[count] & (1u << ((w >> 4) & 3u)))) return 0;
+                if (vd + (count - 1) * stride >= 32) return 0;
                 // The writeback (P = rm != 15) lands on rn only after every lane is stored, so the elements are addressed
                 // from a copy of rn in x16 and the increment is applied to rn at the end.
                 emit(e, a64_add_uxtw(REG_X16, REG_BASE, rn));
                 for (int k = 0; k < count; k++) {
-                    int q = (vd + k) >> 1;
-                    int qlane = ((vd + k) & 1) * 2 + lane;
+                    int dn = vd + k * stride;
+                    int q = dn >> 1;
+                    int qlane = (dn & 1) * 2 + lane;
                     uint32_t imm5 = ((uint32_t)qlane << 3) | 4u;
                     uint32_t off = (uint32_t)k * 4u;
                     if (L) {
@@ -1254,18 +1261,20 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             }
         }
 
-        // ARMv8-A AES (AESE/AESMC/AESD/AESIMC). Encodings are 1111 0011 0 D 00 00 0 Vd 0000 op 0 1 M 0 Vm: every bit except
-        // Vd, Vm, D, M, bit 7 and bit 6 is fixed at 0xF3B00300. Bit 7 selects the in-place AESMC/AESIMC, bit 6 AESD/AESIMC.
-        // A64 has the same four as Vd.16B, Vn.16B, so the operands carry over (Galaxy main+0x5e4924: four AESE then four AESMC).
-        if ((w & 0xFFBF0F50u) == 0xF3B00300u) {
-            int inplace = (int)((w >> 7) & 1);
+        // ARMv8-A AES (AESE/AESD/AESMC/AESIMC). Every bit except Vd, Vm, D, M and bits 7:6 is fixed at 0xF3B00300. The operands
+        // are Q registers, which AArch32 encodes as an even D number (qN is d(2N)), so each field is halved; an odd D number is
+        // not a legal Q operand and falls back. Bit 7 selects the mix forms (AESMC/AESIMC) and bit 6 the inverse ones (AESD/
+        // AESIMC). All four read Qm and write Qd, which may differ: A64 takes the destination in bits 4:0 and the source in 9:5.
+        if ((w & 0xFFBF0F10u) == 0xF3B00300u) {
+            int dnum = ((int)((w >> 22) & 1) << 4) | (int)((w >> 12) & 0xF);
+            int mnum = ((int)((w >> 5) & 1) << 4) | (int)(w & 0xF);
+            if ((dnum & 1) || (mnum & 1)) return 0;   // not a Q operand: an architectural illegal encoding
+            int mix = (int)((w >> 7) & 1);
             int decrypt = (int)((w >> 6) & 1);
-            uint32_t base = decrypt ? (inplace ? 0x4E287800u : 0x4E285800u)   /* AESIMC / AESD */
-                                    : (inplace ? 0x4E286800u : 0x4E284800u);  /* AESMC  / AESE */
-            int vdd = ((int)((w >> 22) & 1) << 4) | (int)((w >> 12) & 0xF);
-            int vmm = ((int)((w >> 5) & 1) << 4) | (int)(w & 0xF);
-            // A64 AES: destination in bits 4:0, source in bits 9:5 (there is no Vm field).
-            emit(e, base | ((uint32_t)(inplace ? vdd : vmm) << 5) | (uint32_t)vdd);
+            uint32_t base = decrypt ? (mix ? 0x4E287800u : 0x4E285800u)   /* AESIMC / AESD */
+                                    : (mix ? 0x4E286800u : 0x4E284800u);  /* AESMC  / AESE */
+            int qd = dnum >> 1, qm = mnum >> 1;
+            emit(e, base | ((uint32_t)qm << 5) | (uint32_t)qd);
             return 1;
         }
         // 2 registers + shift immediate (bit23 == 1, bit4 == 1, immh != 0)
@@ -2315,6 +2324,7 @@ static uint32_t level5_interval(const uint8_t *text, uint32_t size) {
 // original instruction. For a guest path reached only by a direct branch, where an observation gate cannot be placed, this logs the
 // registers a site is entered with and changes no guest state (the probe returns 0 and touches nothing).
 static uint32_t g_probe_addr;
+static int g_probe_set;
 static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, const char *tr_path, const char *idx_path,
                           uint32_t interval_site, uint32_t timing_page,
                           uint32_t *out_tr_size, uint32_t *out_lowered, uint32_t *out_fb) {
@@ -2331,15 +2341,16 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
         e.cur_off = i * 4;
         e.insn_pc = i * 4;
         tr_off[i] = (uint32_t)(e.len * 4);
-        if (g_probe_addr && e.cur_off == g_probe_addr) {
-            // Call the host probe exactly as guest code calls an HLE slot: the dispatcher saves and restores every guest register
-            // around the host call, so flags, the stack and lr survive. lr points at the probed instruction itself, which the
-            // translation then emits: the probe observes the site and the guest still executes it (a return to cur_off + 4
-            // would skip the probed instruction, which breaks a probed `bl` such as a constructor call).
+        if (g_probe_set && e.cur_off == g_probe_addr) {
+            // Call the host probe as guest code calls an HLE slot, but keep the guest's own lr: the trampoline returns through
+            // lr, so the original is stashed in the context's probe scratch slot (ARM32_CTX_PROBE_LR_OFF, pad0[0]) and reloaded. The probed instruction is
+            // then emitted normally, so the probe observes the site and the guest still executes it.
+            emit(&e, a64_str_uimm(2, 14, REG_CTX, ARM32_CTX_PROBE_LR_OFF));
             emit_load_guest_pc(&e, REG_X15, e.cur_off, REG_X16);
             emit(&e, a64_mov_w(14, REG_X15));
             emit_mov_imm32(&e, REG_X17, ARM32_HLE_BASE + 4u);   // slot 1: the host's reserved "dm.probe" slot
             emit(&e, a64_br(REG_DISP));
+            emit(&e, a64_ldr_uimm(2, 14, REG_CTX, ARM32_CTX_PROBE_LR_OFF));
         }
         translate_insn(&e, rd32(text + i * 4));
         if (interval_site && e.cur_off == interval_site) {
@@ -2402,13 +2413,21 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
 int main(int argc, char **argv) {
     int thumb = argc > 1 && !strcmp(argv[argc - 1], "--thumb");
     if (thumb) argc--;
-    // --probe <guest .text offset>: log the registers at one guest instruction (see g_probe_addr)
-    uint32_t probe_ov = 0;
+    // --probe <guest .text offset>: log the registers at one guest instruction (see g_probe_addr). The numeric syntax, the
+    // 32-bit range and the instruction alignment are validated here, so a malformed or truncated value fails the pack.
     if (argc >= 4 && !strcmp(argv[argc - 2], "--probe")) {
-        probe_ov = (uint32_t)strtoul(argv[argc - 1], NULL, 0);
+        const char *v = argv[argc - 1];
+        char *end = NULL;
+        errno = 0;
+        unsigned long off = strtoul(v, &end, 0);
+        if (errno || end == v || *end || off > 0xFFFFFFFFul || (off & 3u)) {
+            fprintf(stderr, "arm32_xlate: --probe takes a 4-byte aligned guest .text offset, got '%s'\n", v);
+            return 2;
+        }
+        g_probe_addr = (uint32_t)off;
+        g_probe_set = 1;
         argc -= 2;
     }
-    g_probe_addr = probe_ov;
     if (argc == 5 && !strcmp(argv[1], "--raw")) {
         FILE *f = fopen(argv[2], "rb");
         if (!f) { perror(argv[2]); return 1; }
