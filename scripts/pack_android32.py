@@ -83,6 +83,7 @@ def main():
     ap.add_argument('--version', type=int, help='the update version (default: newest)')
     ap.add_argument('--out', type=Path, help='pack folder (default: <title>-work/android-pack32)')
     ap.add_argument('--xlate', type=Path, help='arm32_xlate binary (default: dm/tools/arm32_xlate)')
+    ap.add_argument('--probe', help='guest .text offset of main at which to log the registers (arm32_xlate --probe, host "dm.probe")')
     a = ap.parse_args()
     folder = a.game.resolve()
     try:
@@ -146,6 +147,9 @@ def main():
                 for suffix in ('.bin', '.tr.bin', '.tr.idx', '.fixups.tsv'):
                     (out / (m + suffix)).unlink(missing_ok=True)
                 cmd = [sys.executable, str(thumb), str(xlate), str(inp), str(out / m)]
+                if a.probe:
+                    # A one-instruction execution probe (translator --probe): logs the guest registers at that site.
+                    cmd += ['--probe', a.probe]
                 print(f'arm32: {m} ({len(raw)} bytes, build {ids[m]})', flush=True)
                 r = subprocess.run(cmd, capture_output=True, text=True)
                 if r.returncode != 0:

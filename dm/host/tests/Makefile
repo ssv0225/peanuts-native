@@ -189,7 +189,9 @@ $(B)/t_arm32_reloc: t_arm32_reloc.c t_arm32_reloc_arm.c ../loader.c ../dm.h ../h
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format -Wno-deprecated-declarations $(ARM32_RELOC_EXTRA) -I.. $(GINC) -o $@ t_arm32_reloc.c t_arm32_reloc_arm.c
 $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
 	$(CLANG) -O2 -Wall -Wno-unused-function -I.. -o $@ ../../tools/arm32_xlate.c
-$(B)/t_arm32_xlate: t_arm32_xlate.c $(ARM32_ASM) ../arm32.h | $(B)
+# The test runs the translator as a child process (arm32_xlate), so a translator change must rebuild that program; without
+# this dependency a rebuilt test kept spawning a stale arm32_xlate and passed or failed on old codegen.
+$(B)/t_arm32_xlate: t_arm32_xlate.c $(ARM32_ASM) ../arm32.h $(B)/arm32_xlate | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-format $(ARM32_XLATE_EXTRA) -I.. -o $@ t_arm32_xlate.c $(ARM32_ASM)
 run: $(B)/t_symbols
 $(B)/t_symbols: t_symbols.c ../hle.c ../loader.c ../hle.h ../dm.h $(GAME_H) | $(B)

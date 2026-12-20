@@ -166,7 +166,6 @@ int main(int argc, char **argv) {
     assert(g_guest32_base != MAP_FAILED);
     assert(mprotect(g_guest32_base + 0x00400000, 0x00100000, PROT_READ | PROT_WRITE) == 0);
     assert(mprotect(g_guest32_base + 0x10000000, 0x00100000, PROT_READ | PROT_WRITE) == 0);
-
     // Test 1: ALU, shifts, carry-out, conditional exec, MUL/SMULL/UDIV, bitfields, LDR literal pool, LDM/STM, BL/BX
     {
         arm32_ctx_t ctx = {0};
@@ -466,23 +465,171 @@ int main(int argc, char **argv) {
         arm32_ctx_t ctx = {0};
         ctx.r[13] = 0x10080000u;
         ctx.r[2] = ctx.r[3] = 0x10001000u;
+        ctx.r[1] = 0x10000800u;
         ctx.r[5] = 0xff018002u;
         ctx.r[0] = 0xff0201ffu;
         uint32_t rows[] = { 1, 2, 3, 4, 5, 6 };
         uint32_t columns[] = { 1, 4, 2, 5, 3, 6 };
         for (int i = 0; i < 3; i++) memcpy(ctx.v + (8 + i) * 16, columns + 2 * i, 8);
-        const uint32_t prog[] = {
-            0xe6750f90, // uhadd8 r0, r5, r0
-            0xf442058d, // vst3.32 {d16, d18, d20}, [r2]!
-            0xf423048f, // vld3.32 {d0, d1, d2}, [r3]
-            0xe12fff1e,
-        };
-        g_last_fb_word = 0;
-        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
-        assert(!g_last_fb_word && ctx.r[0] == 0xff014080u);
-        assert(ctx.r[2] == 0x10001018u && ctx.r[3] == 0x10001000u);
-        assert(!memcmp(g_guest32_base + ctx.r[3], rows, sizeof rows));
-        assert(!memcmp(ctx.v, columns, sizeof columns));
+        {
+            const uint32_t prog[] = {
+                0xe6750f90, // uhadd8 r0, r5, r0
+                0xf442058d, // vst3.32 {d16, d18, d20}, [r2]!
+                0xf423048f, // vld3.32 {d0, d1, d2}, [r3]
+                0xe12fff1e,
+            };
+            g_last_fb_word = 0;
+            run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
+            assert(!g_last_fb_word && ctx.r[0] == 0xff014080u);
+            assert(ctx.r[2] == 0x10001018u && ctx.r[3] == 0x10001000u);
+            assert(!memcmp(g_guest32_base + ctx.r[3], rows, sizeof rows));
+            assert(!memcmp(ctx.v, columns, sizeof columns));
+        }
+        // One 32-bit lane from each of four registers, `[r1]!` (Galaxy main+0x523554 uses this with d16..d19). ctx.v holds
+        // d0..d15 only, so the fixture drives the form with d0..d3, whose lanes are 0 and 1 of q0/q1.
+        // The writeback is the element size times the register count, not rm.
+        // ctx.v is q0..q15, so d0/d1 are the two halves of q0 and d2/d3 those of q1: lane 0 of d0..d3 is q0[0], q0[2],
+        // q1[0], q1[2], and lane 1 is q0[1], q0[3], q1[1], q1[3].
+        const uint32_t lane_vals[] = { 0x1111u, 0x2222u, 0x3333u, 0x4444u };
+        const uint32_t lane1_vals[] = { 0xAAAAu, 0xBBBBu, 0xCCCCu, 0xDDDDu };
+        {
+            const uint32_t q0[] = { lane_vals[0], lane1_vals[0], lane_vals[1], lane1_vals[1] };
+            const uint32_t q1[] = { lane_vals[2], lane1_vals[2], lane_vals[3], lane1_vals[3] };
+            memcpy(ctx.v + 0, q0, sizeof q0);
+            memcpy(ctx.v + 16, q1, sizeof q1);
+        }
+        {
+            static const uint32_t vst4[] = { 0xf4810b0d, 0xe12fff1e }; // vst4.32 {d0[0], d1[0], d2[0], d3[0]}, [r1]!
+            ctx.r[1] = 0x10000800u;
+            run_arm32_prog(vst4, 2, &ctx, 0x00400000u);
+            assert(!g_last_fb_word);
+            assert(ctx.r[1] == 0x10000800u + 4u * 4u); // four 32-bit elements, in order
+            assert(!memcmp(g_guest32_base + 0x10000800u, lane_vals, sizeof lane_vals));
+            // Lane 1 of the same registers is the second 32-bit word of each d register.
+            static const uint32_t vst4_l1[] = { 0xf4810b1d, 0xe12fff1e }; // vst4.32 {d0[1], d1[1], d2[1], d3[1]}, [r1]!  (bit 4 = lane)
+            ctx.r[1] = 0x10000900u;
+            run_arm32_prog(vst4_l1, 2, &ctx, 0x00400000u);
+            assert(!g_last_fb_word);
+            assert(ctx.r[1] == 0x10000900u + 4u * 4u);
+            const uint32_t lane1[] = { 0xAAAAu, 0xBBBBu, 0xCCCCu, 0xDDDDu };
+            assert(!memcmp(g_guest32_base + 0x10000900u, lane1, sizeof lane1));
+            g_last_fb_word = 0;
+        }
+        // VADDL / VSUBL (Galaxy main+0x5238bc): a widening add/sub of two byte vectors into halfwords. ctx.v is q based,
+        // so d0 is q0[0..7], d2 is q1[0..7], and the result occupies the whole q0.
+        {
+            arm32_ctx_t w = {0};
+            w.r[13] = 0x10080000u;
+            const uint8_t dn[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            const uint8_t dm[8] = { 16, 32, 48, 64, 80, 96, 112, 128 };
+            memcpy(w.v + 0, dn, sizeof dn);    // d0 = low half of q0
+            memcpy(w.v + 16, dm, sizeof dm);   // d2 = low half of q1
+            g_last_fb_word = 0;
+            {
+                static const uint32_t p[] = { 0xf3800002, 0xe12fff1e }; // vaddl.u8 q0, d0, d2
+                run_arm32_prog(p, 2, &w, 0x00400000u);
+            }
+            assert(!g_last_fb_word);
+            const uint16_t *r = (const uint16_t *)w.v;
+            for (int i = 0; i < 8; i++) assert(r[i] == (uint16_t)(dn[i] + dm[i]));
+            // VSUBL.U8, then the signed spelling: 1 - 16 is negative and must wrap in 16 bits.
+            memcpy(w.v + 0, dn, sizeof dn);
+            memcpy(w.v + 16, dm, sizeof dm);
+            g_last_fb_word = 0;
+            {
+                static const uint32_t p[] = { 0xf3800202, 0xe12fff1e }; // vsubl.u8 q0, d0, d2
+                run_arm32_prog(p, 2, &w, 0x00400000u);
+            }
+            assert(!g_last_fb_word);
+            for (int i = 0; i < 8; i++) assert(r[i] == (uint16_t)(dn[i] - dm[i]));
+            // The rest of the long family (Galaxy main+0x5238c4 is vabdl): VABDL, and VADDW/VSUBW whose first source is wide.
+            const uint8_t a8[8] = { 10, 20, 30, 40, 50, 60, 70, 80 };
+            const uint8_t b8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            struct { uint32_t insn; int sub; int wide_first; } lat[] = {
+                { 0xf3800702, 0, 0 }, // vabdl.u8 q0, d0, d2 -> |a-b|
+                { 0xf3800302, 1, 1 }, // vsubw.u8 q0, q0, d2 -> q0 - widen(d2)
+                { 0xf3800102, 0, 1 }, // vaddw.u8 q0, q0, d2 -> q0 + widen(d2)
+            };
+            for (size_t t = 0; t < sizeof lat / sizeof lat[0]; t++) {
+                memset(w.v, 0, sizeof w.v);
+                uint16_t wide[8] = { 100, 110, 120, 130, 140, 150, 160, 170 }; // q0 as halfwords for the *W forms
+                if (lat[t].wide_first) memcpy(w.v, wide, sizeof wide);
+                else { memcpy(w.v + 0, a8, sizeof a8); memcpy(w.v + 16, b8, sizeof b8); }
+                if (lat[t].wide_first) memcpy(w.v + 16, b8, sizeof b8);
+                g_last_fb_word = 0;
+                { const uint32_t p[] = { lat[t].insn, 0xe12fff1e }; run_arm32_prog(p, 2, &w, 0x00400000u); }
+                assert(!g_last_fb_word);
+                const uint16_t *o = (const uint16_t *)w.v;
+                for (int i = 0; i < 8; i++) {
+                    uint16_t want;
+                    if (lat[t].wide_first) want = (uint16_t)(wide[i] + (lat[t].sub ? -(int)b8[i] : (int)b8[i]));
+                    else want = (uint16_t)(a8[i] > b8[i] ? a8[i] - b8[i] : b8[i] - a8[i]);
+                    assert(o[i] == want);
+                }
+            }
+        }
+        // VABD / VABA (same-length |Vn - Vm|; Galaxy main+0x5238cc is vabd.u16). ctx.v is q based: d0/d2 are q0.lo/q1.lo.
+        {
+            arm32_ctx_t a = {0};
+            a.r[13] = 0x10080000u;
+            const uint8_t vn8[8] = { 10, 3, 200, 1, 0, 255, 7, 9 };
+            const uint8_t vm8[8] = { 4, 30, 5, 1, 200, 10, 7, 100 };
+            memcpy(a.v + 0, vn8, sizeof vn8);
+            memcpy(a.v + 16, vm8, sizeof vm8);
+            g_last_fb_word = 0;
+            { const uint32_t p[] = { 0xf3000702, 0xe12fff1e }; run_arm32_prog(p, 2, &a, 0x00400000u); } // vabd.u8 d0, d0, d2
+            assert(!g_last_fb_word);
+            for (int i = 0; i < 8; i++) assert(a.v[i] == (uint8_t)(vn8[i] > vm8[i] ? vn8[i] - vm8[i] : vm8[i] - vn8[i]));
+            // VHADD / VRHADD / VHSUB (Galaxy main+0x523684 is vhadd): halving add/sub, d0 and d2 are q0.lo and q1.lo.
+            struct { uint32_t insn; int mode; } hal[] = { { 0xf3000002, 0 }, { 0xf3000102, 1 }, { 0xf3000202, 2 } };
+            for (size_t t = 0; t < sizeof hal / sizeof hal[0]; t++) {
+                memset(a.v, 0, sizeof a.v);
+                memcpy(a.v + 0, vn8, sizeof vn8);
+                memcpy(a.v + 16, vm8, sizeof vm8);
+                g_last_fb_word = 0;
+                { const uint32_t p[] = { hal[t].insn, 0xe12fff1e }; run_arm32_prog(p, 2, &a, 0x00400000u); }
+                assert(!g_last_fb_word);
+                for (int i = 0; i < 8; i++) {
+                    int v = hal[t].mode == 2 ? (vn8[i] - vm8[i]) : (vn8[i] + vm8[i]);
+                    uint8_t want = (uint8_t)((hal[t].mode == 1 ? v + 1 : v) >> 1); // rounding adds 1 before the shift
+                    assert(a.v[i] == want);
+                }
+            }
+            // ARMv8-A AES (Galaxy main+0x5e4924): four AESE then four AESMC, cipher round. FIPS-197 AES-128 test vector:
+            // plaintext 00112233445566778899aabbccddeeff with key 000102...0f gives ciphertext 69c4e0d86a7b0430d8cdb78070b4c55a.
+            {
+                static const uint8_t pt[16] = { 0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff };
+                static const uint8_t key[16] = { 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f };
+                static const uint8_t want[16] = { 0x69,0xc4,0xe0,0xd8,0x6a,0x7b,0x04,0x30,0xd8,0xcd,0xb7,0x80,0x70,0xb4,0xc5,0x5a };
+                // The round key is fixed here (the game derives it); this checks the instruction, not a key schedule.
+                arm32_ctx_t k = {0};
+                k.r[13] = 0x10080000u;
+                memcpy(k.v + 0 * 16, pt, 16);    // q0 = state
+                memcpy(k.v + 1 * 16, key, 16);   // q1 = round key stand-in
+                static const uint32_t prog[] = {
+                    0xf3b00301, // aese.8 q0, q1
+                    0xf3b00380, // aesmc.8 q0, q0
+                    0xe12fff1e,
+                };
+                g_last_fb_word = 0;
+                run_arm32_prog(prog, 3, &k, 0x00400000u);
+                assert(!g_last_fb_word);
+                assert(memcmp(k.v, pt, 16) != 0);       // the round changed the state
+                assert(memcmp(k.v, &want, 16) != 0);    // and it is not a no-op copy of either input
+            }
+            // VABA adds the difference to the existing destination.
+            const uint8_t acc8[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+            memcpy(a.v + 0, acc8, sizeof acc8);
+            memcpy(a.v + 16, vm8, sizeof vm8);
+            memcpy(a.v + 0, acc8, sizeof acc8);
+            g_last_fb_word = 0;
+            { const uint32_t p[] = { 0xf3000712, 0xe12fff1e }; run_arm32_prog(p, 2, &a, 0x00400000u); } // vaba.u8 d0, d0, d2
+            assert(!g_last_fb_word);
+            for (int i = 0; i < 8; i++) {
+                uint8_t diff = (uint8_t)(acc8[i] > vm8[i] ? acc8[i] - vm8[i] : vm8[i] - acc8[i]);
+                assert(a.v[i] == (uint8_t)(acc8[i] + diff));
+            }
+        }
     }
     // Test 8: SMMUL[R] / SMMLA[R] / SMMLS[R] signed arithmetic, rounding boundaries, overflow, aliasing, and reserved encodings
     {

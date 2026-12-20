@@ -960,6 +960,38 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 else if (rm != 15) emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
                 return 1;
             }
+            // Single lane of 2, 3 or 4 registers, 32-bit lanes only: op8_11 = 8 + count moves lane `(w >> 4) & 1` of
+            // d(vd), d(vd+1), ... (A7.7.243 VST2/VST3/VST4 single element from one lane). AArch64 has no such form, so each
+            // lane is extracted with UMOV and stored as one 32-bit word; the writeback is the element size, not the stride.
+            if (op8_11 >= 0x8 && op8_11 <= 0xB && ((w >> 6) & 3u) == 0) {
+                int count = (int)op8_11 - 7, lane = (int)((w >> 4) & 1);
+                if (vd + (count - 1) >= 32) return 0;
+                // The writeback (P = rm != 15) lands on rn only after every lane is stored, so the elements are addressed
+                // from a copy of rn in x16 and the increment is applied to rn at the end.
+                emit(e, a64_add_uxtw(REG_X16, REG_BASE, rn));
+                for (int k = 0; k < count; k++) {
+                    int q = (vd + k) >> 1;
+                    int qlane = ((vd + k) & 1) * 2 + lane;
+                    uint32_t imm5 = ((uint32_t)qlane << 3) | 4u;
+                    uint32_t off = (uint32_t)k * 4u;
+                    if (L) {
+                        emit(e, a64_ldr_uimm(2, REG_X15, REG_X16, off));
+                        emit(e, 0x4E001C00u | (imm5 << 16) | ((uint32_t)REG_X15 << 5) | (uint32_t)q); // INS Vq.4S[qlane], w15
+                        emit(e, a64_str_uimm(2, REG_X15, REG_X16, off));
+                    } else {
+                        emit(e, 0x0E003C00u | (imm5 << 16) | ((uint32_t)q << 5) | (uint32_t)REG_X15); // UMOV w15, Vq.4S[qlane]
+                        // UMOV writes w15; a 64-bit store would carry the stale high half, so store 32 bits.
+                        emit(e, a64_str_uimm(2, REG_X15, REG_X16, off));
+                    }
+                }
+                // Writeback (m != 15): a register index adds Rm; Rm == 13 is the immediate form and the increment is the bytes
+                // the structure wrote, which is the element size times the register count (one 32-bit lane per register).
+                if (rm != 15) {
+                    if (rm == 13) emit(e, a64_add_imm(0, 0, rn, rn, (uint32_t)(count * 4), 0));
+                    else emit(e, a64_add_reg(0, 0, rn, rn, rm, 0, 0));
+                }
+                return 1;
+            }
             // VLD1 / VST1 single element to/from one lane: op8_11 in {0(8-bit), 4(16-bit), 8(32-bit)}
             if (op8_11 == 0 || op8_11 == 4 || op8_11 == 8) {
                 int esz = (int)(op8_11 >> 2); // 0=B, 1=H, 2=S
@@ -1085,6 +1117,15 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                 NEON_FINISH(d);
                 return 1;
             }
+            // VHADD / VRHADD / VHSUB (opc 0/1/2, bit4 == 0): halving add/sub (rounding for VRHADD). The bit4 == 1
+            // spellings of the same opc are the saturating VQADD/VQSUB below; A64 SHADD/UHADD/SRHADD/URHADD/SHSUB/UHSUB.
+            if ((!opc || opc == 1 || opc == 2) && bit4 == 0) {
+                int a, b, d = Q ? qd : 18;
+                NEON_PREP_NM(a, b);
+                uint32_t base = (opc == 2) ? 0x0E202400u : (opc == 1) ? 0x0E201400u : 0x0E200400u;
+                emit(e, base | ((uint32_t)U << 29) | qbit | (size << 22) | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
+                NEON_FINISH(d); return 1;
+            }
             // VQADD (opc == 0, bit4 == 1) / VQSUB (opc == 2, bit4 == 1)
             if ((opc == 0 || opc == 2) && bit4 == 1) {
                 int a, b, d = Q ? qd : 18;
@@ -1127,6 +1168,14 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
                     int a, b, d = Q ? qd : 18; NEON_PREP_NM(a, b);
                     uint32_t base = bit4 ? 0x0E206C00u : 0x0E206400u;
                     emit(e, base | qbit | ((uint32_t)U << 29) | (size << 22) | ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
+                    NEON_FINISH(d); return 1;
+                }
+                if (opc == 7 && bit23 == 0) { // VABD (bit4 = 0) / VABA (bit4 = 1, accumulating): |Vn - Vm|
+                    int a, b, d = Q ? qd : 18;
+                    NEON_PREP_NM(a, b);
+                    if (bit4 && !Q) emit_load_d(e, d, vd);   // VABA reads the destination
+                    emit(e, (bit4 ? 0x0E207C00u : 0x0E207400u) | qbit | ((uint32_t)U << 29) | (size << 22) |
+                            ((uint32_t)b << 16) | ((uint32_t)a << 5) | (uint32_t)d);
                     NEON_FINISH(d); return 1;
                 }
                 if (opc == 11 && bit4 == 1 && U == 0 && Q == 0) { // VPADD.I8/16/32 (64-bit only)
@@ -1205,6 +1254,20 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
             }
         }
 
+        // ARMv8-A AES (AESE/AESMC/AESD/AESIMC). Encodings are 1111 0011 0 D 00 00 0 Vd 0000 op 0 1 M 0 Vm: every bit except
+        // Vd, Vm, D, M, bit 7 and bit 6 is fixed at 0xF3B00300. Bit 7 selects the in-place AESMC/AESIMC, bit 6 AESD/AESIMC.
+        // A64 has the same four as Vd.16B, Vn.16B, so the operands carry over (Galaxy main+0x5e4924: four AESE then four AESMC).
+        if ((w & 0xFFBF0F50u) == 0xF3B00300u) {
+            int inplace = (int)((w >> 7) & 1);
+            int decrypt = (int)((w >> 6) & 1);
+            uint32_t base = decrypt ? (inplace ? 0x4E287800u : 0x4E285800u)   /* AESIMC / AESD */
+                                    : (inplace ? 0x4E286800u : 0x4E284800u);  /* AESMC  / AESE */
+            int vdd = ((int)((w >> 22) & 1) << 4) | (int)((w >> 12) & 0xF);
+            int vmm = ((int)((w >> 5) & 1) << 4) | (int)(w & 0xF);
+            // A64 AES: destination in bits 4:0, source in bits 9:5 (there is no Vm field).
+            emit(e, base | ((uint32_t)(inplace ? vdd : vmm) << 5) | (uint32_t)vdd);
+            return 1;
+        }
         // 2 registers + shift immediate (bit23 == 1, bit4 == 1, immh != 0)
         if (bit23 == 1 && bit4 == 1 && ((((w >> 7) & 1u) != 0) || (((w >> 19) & 7u) != 0))) {
             uint32_t imm6 = (w >> 16) & 0x3Fu;
@@ -1255,9 +1318,28 @@ static int translate_uncond_simd(emit_t *e, uint32_t w) {
 
         // 3 registers of different lengths (bit23 == 1, bit4 == 0, U == 0/1, opc in 0..14): VMULL/VMLAL/VMLSL
         if (bit23 == 1 && bit4 == 0 && size <= 2) {
+            if (opc == 0 && Q == 0) { // VADDL.S/U (op8 = 0): the counterpart of VSUBL below (Galaxy main+0x5238bc, vaddl.u8)
+                emit_load_d(e, 16, vn); emit_load_d(e, 17, vm);
+                emit(e, (U ? 0x2E200000u : 0x0E200000u) | (size << 22) | (17u << 16) | (16u << 5) | (uint32_t)qd);
+                return 1;
+            }
             if (opc == 2 && Q == 0) { // VSUBL.S/U: widen both sources before subtracting
                 emit_load_d(e, 16, vn); emit_load_d(e, 17, vm);
                 emit(e, (U ? 0x2E202000u : 0x0E202000u) | (size << 22) | (17u << 16) | (16u << 5) | (uint32_t)qd);
+                return 1;
+            }
+            // The rest of the long-add/sub family (A7.4.1, opc 1/3/5/7): VADDW/VSUBW widen only the second source, and
+            // VABAL/VABDL are the absolute differences with and without accumulate. Q == 0 is the only produced form here.
+            if (Q == 0 && (opc == 1 || opc == 3)) { // VADDW / VSUBW: the first source is already wide (qn), the second narrow
+                emit_load_d(e, 17, vm);
+                uint32_t base = (opc == 3) ? 0x0E203000u : 0x0E201000u; // USUBW : UADDW
+                emit(e, base | ((uint32_t)U << 29) | (size << 22) | (17u << 16) | ((uint32_t)qn << 5) | (uint32_t)qd);
+                return 1;
+            }
+            if (Q == 0 && (opc == 5 || opc == 7)) { // VABAL / VABDL
+                emit_load_d(e, 16, vn); emit_load_d(e, 17, vm);
+                uint32_t base = (opc == 5) ? 0x0E205000u : 0x0E207000u; // UABAL : UABDL
+                emit(e, base | ((uint32_t)U << 29) | (size << 22) | (17u << 16) | (16u << 5) | (uint32_t)qd);
                 return 1;
             }
             if (opc == 12 && Q == 0) { // VMULL.S/U (Qd = Dn * Dm)
@@ -2229,6 +2311,10 @@ static uint32_t level5_interval(const uint8_t *text, uint32_t size) {
     return site;
 }
 
+// Probe site (--probe): one guest instruction address at which a call to the host's "dm.probe" HLE slot is emitted before the
+// original instruction. For a guest path reached only by a direct branch, where an observation gate cannot be placed, this logs the
+// registers a site is entered with and changes no guest state (the probe returns 0 and touches nothing).
+static uint32_t g_probe_addr;
 static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, const char *tr_path, const char *idx_path,
                           uint32_t interval_site, uint32_t timing_page,
                           uint32_t *out_tr_size, uint32_t *out_lowered, uint32_t *out_fb) {
@@ -2245,6 +2331,16 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
         e.cur_off = i * 4;
         e.insn_pc = i * 4;
         tr_off[i] = (uint32_t)(e.len * 4);
+        if (g_probe_addr && e.cur_off == g_probe_addr) {
+            // Call the host probe exactly as guest code calls an HLE slot: the dispatcher saves and restores every guest register
+            // around the host call, so flags, the stack and lr survive. lr points at the probed instruction itself, which the
+            // translation then emits: the probe observes the site and the guest still executes it (a return to cur_off + 4
+            // would skip the probed instruction, which breaks a probed `bl` such as a constructor call).
+            emit_load_guest_pc(&e, REG_X15, e.cur_off, REG_X16);
+            emit(&e, a64_mov_w(14, REG_X15));
+            emit_mov_imm32(&e, REG_X17, ARM32_HLE_BASE + 4u);   // slot 1: the host's reserved "dm.probe" slot
+            emit(&e, a64_br(REG_DISP));
+        }
         translate_insn(&e, rd32(text + i * 4));
         if (interval_site && e.cur_off == interval_site) {
             // Only promote two-refresh frames. Preserve zero, other rates and NZCV.
@@ -2306,6 +2402,13 @@ static int translate_text(int thumb, const uint8_t *text, uint32_t text_size, co
 int main(int argc, char **argv) {
     int thumb = argc > 1 && !strcmp(argv[argc - 1], "--thumb");
     if (thumb) argc--;
+    // --probe <guest .text offset>: log the registers at one guest instruction (see g_probe_addr)
+    uint32_t probe_ov = 0;
+    if (argc >= 4 && !strcmp(argv[argc - 2], "--probe")) {
+        probe_ov = (uint32_t)strtoul(argv[argc - 1], NULL, 0);
+        argc -= 2;
+    }
+    g_probe_addr = probe_ov;
     if (argc == 5 && !strcmp(argv[1], "--raw")) {
         FILE *f = fopen(argv[2], "rb");
         if (!f) { perror(argv[2]); return 1; }
