@@ -130,7 +130,7 @@ static int nz_convert(const char *in, const char *out, const NzOpt *o) {
         if (!b || nx_pread_all(c.fd, b, (size_t)x->size, x->off)) abort();
         snprintf(e[i].name, sizeof e[i].name, "%.79s", x->name);
         if (nz_is(x->name, ".nca") && !nz_is(x->name, ".cnmt.nca") && x->size > NX_NCZ_HEAD && !nx_nca_open(&n, &c, x)) {
-            if (n.key_ok && (n.content_type == 0 || n.content_type == 5)) {
+            if (n.key_ok && (n.content_type == 0 || n.content_type == 3 || n.content_type == 5)) {   // PEANUTS: Manual (HtmlDocument) NCAs too
                 nz_ncz(&n, b, (size_t)x->size, o, &bodies[i]);
                 e[i].name[strlen(e[i].name) - 1] = 'z'; e[i].p = bodies[i].p; e[i].n = bodies[i].n; nz++;
             }

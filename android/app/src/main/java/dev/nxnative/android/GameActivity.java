@@ -1064,8 +1064,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             log = new File(LogProvider.dir(this), id + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".log");
             pruneLogs(id);
             ExitWatch.log(log);
+            File htmlDir = new File(packDir.getCanonicalFile(), "html");   // the pack's selected package's HtmlDocument tree (pack_android.py place_html); missing is a soft absence
             List<String> env = new ArrayList<>(List.of(
-                    "DM_ROMFS=" + romfs, "DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "DM_AOC_DIR=" + aoc,
+                    "DM_ROMFS=" + romfs, "DM_SAVE=" + save, "DM_TEMP=" + temp, "DM_ROOT=" + root, "DM_AOC_DIR=" + aoc, "DM_HTML=" + htmlDir,
                     "HOME=" + files, "TMPDIR=" + getCacheDir(), "DM_BUILD_COMMIT=" + BuildConfig.NX_COMMIT,
                     "DM_CTL=" + new File(files, "ctl.txt"), "NX_EXIT_RECORD=" + ExitWatch.record(this)));   // live control lines (peanuts-docs/development/android/TESTING.md "Live control", android/tools/nxctl.sh); DM_CTL= in env.txt turns it off
             env.addAll(dev.peanuts.build.GenericProfile.envLines(this, id, packDir));   // PEANUTS: packDir: a modded variant's own profile.bin (GenericProfile)   // PEANUTS: -PnxGenericHost=true DM_PROFILE_PATH/DM_PROFILE_SEED; empty list otherwise
@@ -1224,7 +1225,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             for (String n : quietNotes) Native.note(n);   // PEANUTS
             { String t = dev.peanuts.smooth.DevView.startToast(this, unknownNotes); if (t != null) android.widget.Toast.makeText(this, t.replace("[RED] ", ""), android.widget.Toast.LENGTH_LONG).show(); }   // PEANUTS: Developer view off: a switch nothing reads goes to the log only
             if (!refused.isEmpty()) {
-                String msg = "not taken: " + String.join(", ", refused) + ": the launcher sets the game's paths (DM_SAVE, DM_ROMFS, DM_TEMP, DM_ROOT, DM_AOC_DIR, HOME) and online play's keys (PN_ONLINE*, PN_NEXTENDO_*)"   // PEANUTS: online play's keys (OnlineEnv)
+                String msg = "not taken: " + String.join(", ", refused) + ": the launcher sets the game's paths (DM_SAVE, DM_ROMFS, DM_TEMP, DM_ROOT, DM_AOC_DIR, DM_HTML, HOME) and online play's keys (PN_ONLINE*, PN_NEXTENDO_*)"   // PEANUTS: online play's keys (OnlineEnv)
                         + (testApp() ? "; DM_SAVE is taken from env-<title ID>.txt only" : "");
                 Native.note("[RED] env: " + msg);
                 if (!dev.peanuts.smooth.DevView.plain(this)) android.widget.Toast.makeText(this, "Environment lines " + msg, android.widget.Toast.LENGTH_LONG).show();   // PEANUTS: Developer view off: the log only
@@ -1574,7 +1575,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
 
     /** Environment keys only the launcher sets: a line of env.txt, env-<id>.txt or the game's own lines that names one is refused (DM_SAVE: see allowSave) */
-    static final java.util.Set<String> PROTECTED = new java.util.HashSet<>(java.util.Arrays.asList("DM_SAVE", "DM_ROMFS", "DM_TEMP", "DM_ROOT", "DM_AOC_DIR", "DM_GUEST_VULKAN", "DM_LAUNCH_PARAM", "DM_PREV_PROGRAM", "HOME"));   // PEANUTS: DM_GUEST_VULKAN is profile-selected; DM_LAUNCH_PARAM/DM_PREV_PROGRAM are set only by the relay (oe::ExecuteProgram).
+    static final java.util.Set<String> PROTECTED = new java.util.HashSet<>(java.util.Arrays.asList("DM_SAVE", "DM_ROMFS", "DM_TEMP", "DM_ROOT", "DM_AOC_DIR", "DM_HTML", "DM_GUEST_VULKAN", "DM_LAUNCH_PARAM", "DM_PREV_PROGRAM", "HOME"));   // PEANUTS: DM_GUEST_VULKAN is profile-selected; DM_HTML is the pack's html/ tree; DM_LAUNCH_PARAM/DM_PREV_PROGRAM are set only by the relay (oe::ExecuteProgram).
     private final List<String> refused = new ArrayList<>();
     private String testSave;   // DM_SAVE from env-<id>.txt in the test app: a test run's own save folder (a copied seed), never the user's
 

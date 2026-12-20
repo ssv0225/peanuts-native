@@ -121,7 +121,7 @@ DM_GUEST_VULKAN	internal	Graphics			text			game						Launcher verifies the embed
 DM_HITCH_DUMP	developer	Diagnostics			text			both						
 DM_HLECOUNT	developer	Diagnostics			text			both						
 DM_HLECOUNT_AT	developer	Diagnostics			text			both						
-DM_HTML	developer	Diagnostics			text			both						
+DM_HTML	internal	Diagnostics			text			both						Android launcher sets the pack html folder
 DM_ICON	developer	Diagnostics			text			both						
 DM_IMPORTS	developer	Diagnostics			text			both						
 DM_IN_PROCESS	internal	Packing			text			both						Set by the packer for a tool it runs in process [PEANUTS]

@@ -45,6 +45,14 @@ class Wiring(unittest.TestCase):
         self.assertIn('exec_program_setup(env);', n)
         self.assertIn('exit_append("state=stopped\\n", 14);', n)
 
+    def test_game_activity_pack_html_root(self):
+        g = (JAVA / 'GameActivity.java').read_text(encoding='utf-8')
+        self.assertIn('new File(packDir.getCanonicalFile(), "html")', g)
+        self.assertLess(g.index('"DM_HTML=" + htmlDir'), g.index('env.addAll(user)'), 'DM_HTML is set by the launcher before the user lines')
+        prot = next(l for l in g.splitlines() if 'static final java.util.Set<String> PROTECTED' in l)
+        self.assertIn('"DM_HTML"', prot)
+        self.assertIn('DM_SAVE, DM_ROMFS, DM_TEMP, DM_ROOT, DM_AOC_DIR, DM_HTML, HOME', g)
+
     def test_game_activity_relay_and_precedence(self):
         g = (JAVA / 'GameActivity.java').read_text(encoding='utf-8')
         self.assertIn('static boolean executeProgram(int index, byte[] param)', g)

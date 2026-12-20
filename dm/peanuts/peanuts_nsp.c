@@ -40,7 +40,7 @@ static void nsp_destroy(pn_nsp *a) {
     if (!a) return;
     if (a->has_upd) nx_nca_close(&a->upd);    // before its base: the cache's entries of both go with their tables
     if (a->has_base) nx_nca_close(&a->base);
-    for (int i = 0; i < a->nc; i++) { free(a->ts[i]); nx_container_close(&a->c[i]); }
+    for (int i = 0; i < a->nc; i++) { nx_titles_free(a->ts[i], a->nts[i]); nx_container_close(&a->c[i]); }
 }
 
 static void nsp_shared_release(void *vp) {

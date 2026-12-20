@@ -63,7 +63,7 @@ int nximport_probe(const char *path, NxImportInfo *out, int max, int *count) {
     nx_program = old;
     for (int i = 0; i < n && i < max; i++) fill_info(&out[i], &ts[i]);
     if (count) *count = n;
-    free(ts); nx_container_close(&c); return 0;
+    nx_titles_free(ts, n); nx_container_close(&c); return 0;
 }
 
 int nximport_probe_all(const char *path, NxImportInfo **out, int *count) {
@@ -102,7 +102,7 @@ int nximport_icon(const char *path, const char *title_id, const char *out_png) {
     rc = nx_jpeg_to_png(jpg, (size_t)ic->size, out_png);
 out:
 fail:
-    free(jpg); nx_node_free(root); if (have_ctl) nx_nca_close(&ctl); free(ts); nx_container_close(&c); return rc;
+    free(jpg); nx_node_free(root); if (have_ctl) nx_nca_close(&ctl); nx_titles_free(ts, n); nx_container_close(&c); return rc;
 }
 
 // ---------------------------------------------------------------- .nup writer
@@ -113,9 +113,10 @@ typedef struct Pkg {
 } Pkg;
 typedef struct Src { NxContainer c; NxTitle *ts; int n; } Src;
 typedef struct Job {
-    // Sized once from the inputs (cap: every title they hold), never grown: each title gives at most one package and one NCA, and nodes point into ncas.
+    // Sized once from the inputs (cap: every title they hold; nca_cap: every content NCA they can open), never grown: each title gives at most one package
+    // and one content NCA plus one NCA per HtmlDocument, and nodes point into ncas.
     // Fixed arrays of 64 packages stopped a game with many add-ons (#570: a game, its update and 98 DLC files)
-    int cap;
+    int cap, nca_cap;
     Pkg *pk; int npk;
     NxNca *ncas; int nncas;       // every NCA the trees read from (kept open: nodes point at them)
     NxNcz **ncz;                  // ncz[i]: the NCZ ncas[i] is read from (an NSZ's or XCZ's), else NULL
@@ -179,7 +180,7 @@ static int nca_checks(NxNca *n, const NxTitle *t, const NxEntry *e) {
 // (nca_checks), or <id>.ncz rebuilt from its compressed bytes and checked against both
 static NxNca *job_nca(Job *j, const NxTitle *t, const char *id, const uint8_t sha[32], uint64_t size) {
     const NxContainer *c = t->c;
-    if (j->nncas >= j->cap) { nx_err("too many NCAs"); return NULL; }
+    if (j->nncas >= j->nca_cap) { nx_err("too many NCAs"); return NULL; }
     char nm[48]; snprintf(nm, sizeof nm, "%s.nca", id);
     const NxEntry *e = nx_container_find(c, nm); NxNcz *z = NULL;
     if (!e) { snprintf(nm, sizeof nm, "%s.ncz", id); e = nx_container_find(c, nm); }
@@ -228,16 +229,64 @@ static int job_ncz_bytes(const NxTitle *t, const char *id, uint64_t *sum) {
     if (nx_ncz_open(&z, t->c, e)) return -1;
     *sum += nx_ncz_body(z); nx_ncz_close(z); return 0;
 }
+// Every compressed content NCA a package opens: its program (or data) and every HtmlDocument
+static int pkg_ncz_bytes(const NxTitle *t, uint64_t *sum) {
+    if (job_ncz_bytes(t, t->kind == 2 ? t->data : t->program, sum)) return -1;
+    for (int k = 0; k < t->nhtml; k++) if (job_ncz_bytes(t, t->html[k].id, sum)) return -1;
+    return 0;
+}
 
-static int add_pkg(Job *j, const NxTitle *t, int kind, uint64_t tid, uint32_t ver, NxNode *exefs, NxNode *romfs) {
-    if (j->npk >= j->cap) { nx_err("too many packages"); return -1; }
-    Pkg *p = &j->pk[j->npk]; memset(p, 0, sizeof *p); p->t = t; p->kind = kind; p->tid = tid; p->ver = ver;
-    if (!(p->root = nx_node_new("", 0, 1))) { nx_err("out of memory"); return -1; }
-    if (exefs) { char *nm = strdup("exefs"); if (!nm) { nx_err("out of memory"); return -1; } free(exefs->name); exefs->name = nm; if (!nx_node_add(p->root, exefs)) return -1; }
-    if (romfs) { char *nm = strdup("romfs"); if (!nm) { nx_err("out of memory"); return -1; } free(romfs->name); romfs->name = nm; if (!nx_node_add(p->root, romfs)) return -1; }
+static int add_pkg(Job *j, const NxTitle *t, int kind, uint64_t tid, uint32_t ver, NxNode *exefs, NxNode *romfs, NxNode *html) {
+    if (j->npk >= j->cap) { nx_err("too many packages"); nx_node_free(exefs); nx_node_free(romfs); nx_node_free(html); return -1; }
+    NxNode *root = nx_node_new("", 0, 1); if (!root) { nx_err("out of memory"); nx_node_free(exefs); nx_node_free(romfs); nx_node_free(html); return -1; }
+    NxNode **part[3] = { &exefs, &romfs, &html }; static const char *const part_name[3] = { "exefs", "romfs", "html" };
+    for (int i = 0; i < 3; i++) {
+        NxNode *n = *part[i]; if (!n) continue;
+        char *nm = strdup(part_name[i]); if (!nm) { nx_err("out of memory"); goto fail; }
+        free(n->name); n->name = nm;
+        if (!nx_node_add(root, n)) goto fail;
+        *part[i] = NULL;   // now owned by root
+    }
+    Pkg *p = &j->pk[j->npk]; memset(p, 0, sizeof *p); p->t = t; p->kind = kind; p->tid = tid; p->ver = ver; p->root = root;
     if (kind < 2 && (tid & 0xF) && !nx_program) { if (kind == 0) snprintf(p->sel, sizeof p->sel, "program/%d/base", (int)(tid & 0xF)); else snprintf(p->sel, sizeof p->sel, "program/%d/update/%u", (int)(tid & 0xF), ver); }   // PEANUTS: program N
     else if (kind == 0) strcpy(p->sel, "base"); else if (kind == 1) snprintf(p->sel, sizeof p->sel, "update/%u", ver); else snprintf(p->sel, sizeof p->sel, "addon/%016llx", (unsigned long long)tid);
     j->npk++; return 0;
+fail:
+    nx_node_free(root); nx_node_free(exefs); nx_node_free(romfs); nx_node_free(html); return -1;
+}
+
+// An HtmlDocument NCA's data tree for one package: each retained document becomes html/html<N>/ (the NCA's RomFS root holds html-document/).
+// A patch document (BKTR) is read over the base package's document with the same CNMT id offset and document ordinal; base is that package's
+// records and their opened NCAs (NULL for a base package, which cannot patch another document). saved, when given, receives the package's
+// opened document NCAs for its updates to patch over; the caller frees *saved. No documents: *out is NULL and nothing is opened.
+typedef struct HtmlBase { NxNca *nca; int sec; uint8_t id_off; uint16_t doc; } HtmlBase;
+static int html_package(Job *j, const NxTitle *t, const HtmlBase *base, int nbase, NxNode **out, HtmlBase **saved) {
+    *out = NULL; if (saved) *saved = NULL;
+    if (!t->nhtml) return 0;
+    NxNode *root = nx_node_new("", 0, 1); HtmlBase *sb = saved ? calloc((size_t)t->nhtml, sizeof *sb) : NULL;
+    if (!root || (saved && !sb)) { nx_node_free(root); free(sb); nx_err("out of memory"); return -1; }
+    for (int k = 0; k < t->nhtml; k++) {
+        const NxHtmlDoc *d = &t->html[k];
+        NxNca *n = job_nca(j, t, d->id, d->sha, d->size); if (!n) goto fail;
+        int ro = nx_nca_find_section(n, NX_FS_ROMFS);
+        if (ro < 0) { nx_err("%s: HtmlDocument NCA %s has no RomFS section", n->id, d->id); goto fail; }
+        if (n->sec[ro].crypt_type == 4) {
+            const HtmlBase *b = NULL;
+            for (int i = 0; i < nbase; i++) if (base[i].id_off == d->id_off && base[i].doc == d->doc) { b = &base[i]; break; }
+            if (!b) { nx_err("HtmlDocument NCA %s (%s) patches the base package's document %u (program offset %u, document %u), which is not among the inputs", d->id, leaf_of(t->c->path), (unsigned)d->doc, (unsigned)d->id_off, (unsigned)d->doc); goto fail; }
+            if (nx_nca_set_base(n, ro, b->nca, b->sec)) goto fail;
+            if (!j->ncz[j->nncas - 1]) { char what[320]; title_what(t, what, sizeof what); if (nx_sec_verify(n, ro, what)) goto fail; }
+        }
+        if (sb) { sb[k].nca = n; sb[k].sec = ro; sb[k].id_off = d->id_off; sb[k].doc = d->doc; }
+        NxNode *doc = nx_romfs_tree(n, ro); if (!doc) goto fail;
+        char nm[24]; snprintf(nm, sizeof nm, "html%u", (unsigned)d->doc);
+        char *copy = strdup(nm); if (!copy) { nx_node_free(doc); nx_err("out of memory"); goto fail; }
+        free(doc->name); doc->name = copy;
+        if (!nx_node_add(root, doc)) { nx_node_free(doc); goto fail; }
+    }
+    *out = root; if (saved) *saved = sb; return 0;
+fail:
+    nx_node_free(root); free(sb); return -1;
 }
 
 // ---- a package's meta block (SPEC §5): records of a type (u16), a zero (u16), a size (u32) and the bytes, no padding, sorted by type. The spec's own type
@@ -541,12 +590,13 @@ static int write_nup(Job *j, const char *out) {
     for (int p = 0; p < j->npk; p++) if (push(&j->dirs, &j->nd, &j->dcap, j->pk[p].root)) goto out;
     for (uint32_t i = 0; i < j->nd; i++) { NxNode *d = j->dirs[i]; d->id = i; for (int k = 0; k < d->nkids; k++) if (d->kids[k]->is_dir && push(&j->dirs, &j->nd, &j->dcap, d->kids[k])) goto out; }
     for (uint32_t i = 0; i < j->nd; i++) { NxNode *d = j->dirs[i]; for (int k = 0; k < d->nkids; k++) if (!d->kids[k]->is_dir) { d->kids[k]->id = j->nf; if (push(&j->files, &j->nf, &j->fcap, d->kids[k])) goto out; } }
-    // the step name of each file: "<selector>/<exefs|romfs>"
-    if (!(stepnames = calloc((size_t)j->npk * 2, 64)) || !(steps = calloc(j->nf ? j->nf : 1, sizeof *steps))) NX_FAIL("out of memory");
+    // the step name of each file: "<selector>/<exefs|romfs|html>"
+    int perpkg = 1; for (int p = 0; p < j->npk; p++) if (j->pk[p].root->nkids > perpkg) perpkg = j->pk[p].root->nkids;
+    if (!(stepnames = calloc((size_t)j->npk * (size_t)perpkg, 64)) || !(steps = calloc(j->nf ? j->nf : 1, sizeof *steps))) NX_FAIL("out of memory");
     for (int p = 0; p < j->npk; p++) for (int t = 0; t < j->pk[p].root->nkids; t++) {
-        NxNode *top = j->pk[p].root->kids[t]; snprintf(stepnames[p * 2 + t], 64, "%s/%s", j->pk[p].sel, top->name);
+        NxNode *top = j->pk[p].root->kids[t]; snprintf(stepnames[p * perpkg + t], 64, "%s/%s", j->pk[p].sel, top->name);
         NxNode **fl = NULL; uint32_t nfl = 0, cfl = 0; if (collect_files(top, &fl, &nfl, &cfl)) goto out;
-        for (uint32_t i = 0; i < nfl; i++) steps[fl[i]->id] = stepnames[p * 2 + t];
+        for (uint32_t i = 0; i < nfl; i++) steps[fl[i]->id] = stepnames[p * perpkg + t];
         free(fl);
     }
     uint64_t nkids = 0; for (uint32_t i = 0; i < j->nd; i++) nkids += (uint64_t)j->dirs[i]->nkids;
@@ -622,7 +672,7 @@ int nximport_write_nup(const char *out_nup, const char **inputs, int n_inputs, c
 
 int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inputs, const char *base_title_id, const NxTake *take,
                        void (*progress)(void *user, const char *step, long long done, long long total), void *user) {
-    Src *src = NULL, *psrc = NULL; Job *j = NULL; int rc = -1, nprog = 0; uint64_t base_tid;
+    Src *src = NULL, *psrc = NULL; Job *j = NULL; HtmlBase **base_html = NULL; int *base_nhtml = NULL; int rc = -1, nprog = 0; uint64_t base_tid;
     if (!nx_keys.loaded) { nx_err("keys not loaded (nximport_keys)"); return -1; }
     if (parse_tid(base_title_id, &base_tid)) { nx_err("bad base title id %s", base_title_id ? base_title_id : "(null)"); return -1; }
     if (n_inputs < 1 || !inputs) { nx_err("no inputs"); return -1; }
@@ -646,8 +696,13 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
         j->cap += s->n;
     }
     if (j->cap < 1) j->cap = 1;
-    if (!(j->pk = calloc((size_t)j->cap, sizeof *j->pk)) || !(j->ncas = calloc((size_t)j->cap, sizeof *j->ncas)) || !(j->ncz = calloc((size_t)j->cap, sizeof *j->ncz)))
+    { int ncap = 0;
+      for (int i = 0; i < n_inputs; i++) for (int k = 0; k < src[i].n; k++) ncap += 1 + src[i].ts[k].nhtml;
+      if (psrc) for (int i = 0; i < nprog * n_inputs; i++) for (int k = 0; k < psrc[i].n; k++) ncap += 1 + psrc[i].ts[k].nhtml;
+      j->nca_cap = ncap > 0 ? ncap : 1; }
+    if (!(j->pk = calloc((size_t)j->cap, sizeof *j->pk)) || !(j->ncas = calloc((size_t)j->nca_cap, sizeof *j->ncas)) || !(j->ncz = calloc((size_t)j->nca_cap, sizeof *j->ncz)))
         NX_FAIL("out of memory");
+    if (!(base_html = calloc((size_t)nprog + 1, sizeof *base_html)) || !(base_nhtml = calloc((size_t)nprog + 1, sizeof *base_nhtml))) NX_FAIL("out of memory");
     // the base first (its RomFS is the updates' base), then the updates by version, then the add-ons
     const NxTitle *base = NULL; NxNca *base_prog = NULL; int base_rom = -1;
     for (int i = 0; i < n_inputs && !base; i++) for (int k = 0; k < src[i].n; k++) if (src[i].ts[k].kind == 0 && src[i].ts[k].title_id == base_tid) { base = &src[i].ts[k]; break; }
@@ -656,16 +711,29 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
     { const char *td = getenv("NXIMPORT_TMPDIR"), *sl = strrchr(out_nup, '/'), *bs = strrchr(out_nup, '\\'); if (bs && (!sl || bs > sl)) sl = bs;
       if (td && *td) snprintf(j->tmp, sizeof j->tmp, "%s", td);
       else snprintf(j->tmp, sizeof j->tmp, "%.*s.%s.unpack", sl ? (int)(sl - out_nup + 1) : 0, out_nup, sl ? sl + 1 : out_nup); }
-    { uint64_t sum = 0; uint32_t *vers = calloc((size_t)j->cap, sizeof *vers); uint64_t *aoc = calloc((size_t)j->cap, sizeof *aoc); int nv = 0, na = 0, bad = !vers || !aoc;
+    { uint64_t sum = 0; uint32_t *vers = calloc((size_t)j->cap, sizeof *vers); uint64_t *aoc = calloc((size_t)j->cap, sizeof *aoc);
+      uint32_t **pvers = calloc((size_t)nprog + 1, sizeof *pvers); int *pnv = calloc((size_t)nprog + 1, sizeof *pnv); int nv = 0, na = 0, bad = !vers || !aoc || !pvers || !pnv;
+      if (!bad) for (int q = 1; q <= nprog; q++) if (!(pvers[q] = calloc((size_t)j->cap, sizeof *pvers[q]))) { bad = 1; break; }
       if (bad) nx_err("out of memory");
-      if (!bad && base && job_ncz_bytes(base, base->program, &sum)) bad = 1;
+      if (!bad && base && base->program[0] && pkg_ncz_bytes(base, &sum)) bad = 1;
       for (int pass = 0; pass < 2 && !bad; pass++) for (int i = 0; i < n_inputs && !bad; i++) for (int k = 0; k < src[i].n && !bad; k++) {
           const NxTitle *t = &src[i].ts[k]; int dup = 0;
           if (t->app_id != base_tid || t->kind != (pass ? 2 : 1) || !taken(take, t)) continue;
-          if (t->kind == 1) { for (int q = 0; q < nv; q++) dup |= vers[q] == t->version; if (dup || nv == j->cap) continue; vers[nv++] = t->version; if (job_ncz_bytes(t, t->program, &sum)) bad = 1; }
-          else { for (int q = 0; q < na; q++) dup |= aoc[q] == t->title_id; if (dup || na == j->cap) continue; aoc[na++] = t->title_id; if (job_ncz_bytes(t, t->data, &sum)) bad = 1; }
+          if (t->kind == 1) { for (int q = 0; q < nv; q++) dup |= vers[q] == t->version; if (dup || nv == j->cap) continue; vers[nv++] = t->version; if (pkg_ncz_bytes(t, &sum)) bad = 1; }
+          else { for (int q = 0; q < na; q++) dup |= aoc[q] == t->title_id; if (dup || na == j->cap) continue; aoc[na++] = t->title_id; if (pkg_ncz_bytes(t, &sum)) bad = 1; }
       }
-      free(vers); free(aoc);
+      for (int q = 1; q <= nprog && !bad; q++) {
+          const NxTitle *pb = NULL;
+          for (int i = 0; i < n_inputs && !pb; i++) { Src *s = &psrc[(q - 1) * n_inputs + i]; for (int k = 0; k < s->n; k++) if (s->ts[k].kind == 0 && s->ts[k].title_id == base_tid && s->ts[k].program[0]) { pb = &s->ts[k]; break; } }
+          if (pb && pkg_ncz_bytes(pb, &sum)) bad = 1;
+          for (int i = 0; i < n_inputs && !bad; i++) { Src *s = &psrc[(q - 1) * n_inputs + i]; for (int k = 0; k < s->n && !bad; k++) {
+              const NxTitle *t = &s->ts[k]; if (t->app_id != base_tid || t->kind != 1 || !t->program[0] || !taken(take, t)) continue;
+              int dup = 0; for (int u = 0; u < pnv[q]; u++) if (pvers[q][u] == t->version) dup = 1; if (dup) continue;
+              pvers[q][pnv[q]++] = t->version;
+              if (pkg_ncz_bytes(t, &sum)) bad = 1;
+          } }
+      }
+      free(vers); free(aoc); for (int q = 1; q <= nprog; q++) free(pvers[q]); free(pvers); free(pnv);
       if (bad) goto out;
       j->prep_total = (long long)sum; }
     if (base) {
@@ -678,7 +746,9 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
         // update's base (nx_nca_set_base below), not a tree of its own
         int rom_tree = base_rom >= 0 && !base_prog->sec[base_rom].sparse;
         NxNode *romfs = rom_tree ? nx_romfs_tree(base_prog, base_rom) : NULL; if (rom_tree && !romfs) { nx_node_free(exefs); goto out; }
-        if (add_pkg(j, base, 0, base->title_id + (uint64_t)nx_program, base->version, exefs, romfs)) goto out;   // PEANUTS: program N: the application's title ID + N
+        NxNode *html = NULL; if (html_package(j, base, NULL, 0, &html, &base_html[0])) { nx_node_free(exefs); nx_node_free(romfs); goto out; }
+        base_nhtml[0] = base->nhtml;
+        if (add_pkg(j, base, 0, base->title_id + (uint64_t)nx_program, base->version, exefs, romfs, html)) goto out;   // PEANUTS: program N: the application's title ID + N
         j->base_rom = base_prog; j->base_rom_sec = base_rom;
     }
 
@@ -707,7 +777,8 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
             }
             NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) goto out;
             NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); goto out; }
-            if (add_pkg(j, t, 1, t->title_id + (uint64_t)nx_program, t->version, exefs, romfs)) goto out;   // PEANUTS: program N
+            NxNode *html = NULL; if (html_package(j, t, base_html[0], base_nhtml[0], &html, NULL)) { nx_node_free(exefs); nx_node_free(romfs); goto out; }
+            if (add_pkg(j, t, 1, t->title_id + (uint64_t)nx_program, t->version, exefs, romfs, html)) goto out;   // PEANUTS: program N
             j->pk[j->npk - 1].flags = base ? 0 : 1;
         } else {
             int dup = 0; for (int p = 0; p < j->npk; p++) if (j->pk[p].kind == 2 && j->pk[p].tid == t->title_id) dup = 1; if (dup) continue;
@@ -715,7 +786,7 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
             NxNca *dn = job_nca(j, t, t->data, t->data_sha, t->data_size); if (!dn) goto out;
             int ro = nx_nca_find_section(dn, NX_FS_ROMFS); if (ro < 0) NX_FAIL("add-on %016llx has no RomFS", (unsigned long long)t->title_id);
             NxNode *romfs = nx_romfs_tree(dn, ro); if (!romfs) goto out;
-            if (add_pkg(j, t, 2, t->title_id, t->version, NULL, romfs)) goto out;
+            if (add_pkg(j, t, 2, t->title_id, t->version, NULL, romfs, NULL)) goto out;
         }
     }
     // PEANUTS: programs 1-N: each its base (title ID + N) and its updates (the update's title ID + N), its update's RomFS patched over its own base. The
@@ -729,7 +800,9 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
             NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pp, ex) : NULL; if (ex >= 0 && !exefs) goto out;
             int rom_tree = pr >= 0 && !pp->sec[pr].sparse;
             NxNode *romfs = rom_tree ? nx_romfs_tree(pp, pr) : NULL; if (rom_tree && !romfs) { nx_node_free(exefs); goto out; }
-            if (add_pkg(j, pb, 0, base_tid + (uint64_t)q, pb->version, exefs, romfs)) goto out;
+            NxNode *html = NULL; if (html_package(j, pb, NULL, 0, &html, &base_html[q])) { nx_node_free(exefs); nx_node_free(romfs); goto out; }
+            base_nhtml[q] = pb->nhtml;
+            if (add_pkg(j, pb, 0, base_tid + (uint64_t)q, pb->version, exefs, romfs, html)) goto out;
         }
         for (int i = 0; i < n_inputs; i++) { Src *s = &psrc[(q - 1) * n_inputs + i]; for (int k = 0; k < s->n; k++) {
             const NxTitle *t = &s->ts[k];
@@ -746,7 +819,8 @@ int nximport_write_nup_take(const char *out_nup, const char **inputs, int n_inpu
             }
             NxNode *exefs = ex >= 0 ? nx_pfs0_tree(pn, ex) : NULL; if (ex >= 0 && !exefs) goto out;
             NxNode *romfs = ro >= 0 ? nx_romfs_tree(pn, ro) : NULL; if (ro >= 0 && !romfs) { nx_node_free(exefs); goto out; }
-            if (add_pkg(j, t, 1, t->title_id + (uint64_t)q, t->version, exefs, romfs)) goto out;
+            NxNode *html = NULL; if (html_package(j, t, base_html[q], base_nhtml[q], &html, NULL)) { nx_node_free(exefs); nx_node_free(romfs); goto out; }
+            if (add_pkg(j, t, 1, t->title_id + (uint64_t)q, t->version, exefs, romfs, html)) goto out;
             j->pk[j->npk - 1].flags = pb ? 0 : 1;
         } }
     }
@@ -789,8 +863,9 @@ fail:
         if (j->tmp[0] && !getenv("NXIMPORT_TMPDIR")) rmdir(j->tmp);   // the folder made for it, when empty (a folder of the caller's stays)
         free(j->dirs); free(j->files); free(j->pool); free(j->idx); free(j->shamap); free(j->basefiles); free(j);
     }
-    if (psrc) { for (int i = 0; i < nprog * n_inputs; i++) free(psrc[i].ts); free(psrc); }   // PEANUTS: their containers are src's
-    if (src) { for (int i = 0; i < n_inputs; i++) { free(src[i].ts); nx_container_close(&src[i].c); } free(src); }
+    if (base_html) { for (int q = 0; q <= nprog; q++) free(base_html[q]); free(base_html); } free(base_nhtml);
+    if (psrc) { for (int i = 0; i < nprog * n_inputs; i++) nx_titles_free(psrc[i].ts, psrc[i].n); free(psrc); }   // PEANUTS: their containers are src's
+    if (src) { for (int i = 0; i < n_inputs; i++) { nx_titles_free(src[i].ts, src[i].n); nx_container_close(&src[i].c); } free(src); }
     nx_ncz_thread_done();
     atomic_store(&nx_stop, 0);   // a Stop ends this import only
     return rc;

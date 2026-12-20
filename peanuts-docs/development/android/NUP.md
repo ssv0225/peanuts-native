@@ -82,6 +82,26 @@ the rest after it is unambiguous. Tools take these wherever they take the matchi
 `<file>.nup:<selector>/romfs` (also `<file>.nup:<selector>` and plain `<file>.nup`, both meaning that package's RomFS), and
 `pack.tsv` writes the full `/romfs` form.
 
+### Offline HTML pages
+
+A base or update package can carry its HtmlDocument trees under `html/` at the package root, beside `exefs/` and `romfs/`:
+each retained document is `html/html<N>/html-document/...`, numbered 1 to N from the package's HtmlDocument records for that
+program in CNMT order (the id offset in those records selects the program; the number is the document's ordinal, not its id
+offset). `nximport_cli nup` fills the tree from the package's own HtmlDocument NCAs: a base package carries the base's
+documents, an update package carries its own (an update document that is a BKTR patch is stored patched over the matching
+base document), and an update package never carries the base's documents. A package with no HtmlDocument record has no
+`html/` tree, which is a supported absence.
+
+`scripts/pack_android.py` mirrors the selected version and program's exact package `html/` tree into `<pack>/html/`, replacing
+changed files and removing stale content (and removing `<pack>/html/` when the selected package has no tree); `pack.tsv` has
+no HTML row. `GameActivity` sets `DM_HTML` to the canonical `<pack>/html` path and protects it, so user lines cannot point the
+web view elsewhere. The host looks for `html-document` and `html<N>/html-document` under `DM_HTML`; the Android WebView
+serves the page when the requested document resolves under one of those folders, and a missing tree or page logs
+`not found (DM_HTML)` and continues with the host's stand-in. `peanuts/scripts/nup-extract.py` extracts the tree beside `exefs/` and `romfs/` for program 0
+(`base/html`, `updates/<v>/html`) and under `program/<n>/` for other programs (`base/program/<n>/html`,
+`updates/<v>/program/<n>/html`); `--exefs-only` and `--heads` leave it out. `dm/tools/nup_pack.py` packs a folder dump's
+`html/` beside each package's `exefs/` and `romfs/`.
+
 ## Host (dm/host/hle_fs.c, dm/host/nup_image.h)
 
 - `DM_ROMFS` may be `<file>.nup` or `<file>.nup:<selector>`. The mount reads the TOC, checks it, and maps the chosen

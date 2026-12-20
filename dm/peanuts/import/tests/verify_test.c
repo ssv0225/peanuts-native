@@ -78,7 +78,7 @@ static void locate(const char *path, Loc *l) {
     if (nx_container_open(&l->c, path) || nx_container_titles(&l->c, &ts, &nt) || !nt) { printf("cannot open %s: %s\n", path, nximport_last_error()); abort(); }
     snprintf(nm, sizeof nm, "%s.nca", ts[0].program[0] ? ts[0].program : ts[0].data);
     if (!(l->e = nx_container_find(&l->c, nm)) || nx_nca_open(&l->n, &l->c, l->e)) abort();
-    free(ts);
+    nx_titles_free(ts, nt);
 }
 static void unlocate(Loc *l) { nx_nca_close(&l->n); nx_container_close(&l->c); }
 static uint64_t at_sec(const Loc *l, int s, uint64_t off) { return l->e->off + l->n.sec[s].off + off; }   // a section's byte in the dump file

@@ -963,6 +963,11 @@ static void meta_not_nca(const NxContainer *c, const NxEntry *e) {
 }
 
 int nx_program, nx_program_max;   // nximport_set_program; PEANUTS: nx_program_max, the highest program index 1-15 the CNMTs read name (nx_internal.h)
+void nx_titles_free(NxTitle *ts, int n) {
+    if (!ts) return;
+    for (int i = 0; i < n; i++) free(ts[i].html);
+    free(ts);
+}
 int nx_container_titles(NxContainer *c, NxTitle **out, int *count) {
     NxTitle *ts = NULL; int n = 0;
     for (int i = 0; i < c->n; i++) {
@@ -981,6 +986,7 @@ int nx_container_titles(NxContainer *c, NxTitle **out, int *count) {
         t.title_id = u64(b); t.version = u32(b + 8); int type = b[0xC]; uint16_t ext = u16(b + 0xE), cc = u16(b + 0x10);
         t.kind = type == 0x80 ? 0 : type == 0x81 ? 1 : type == 0x82 ? 2 : -1;
         t.app_id = t.kind == 0 ? t.title_id : (ext >= 8 && cf->size >= 0x28 ? u64(b + 0x20) : 0);
+        int bad = 0;
         for (uint32_t k = 0; k < cc; k++) {
             size_t ro = 0x20 + ext + 0x38 * k; if (ro + 0x38 > cf->size) break;
             const uint8_t *r = b + ro; int ct = r[0x36];
@@ -993,14 +999,24 @@ int nx_container_titles(NxContainer *c, NxTitle **out, int *count) {
             if (ct == 1 && !t.program[0]) { hexid(t.program, r + 0x20); memcpy(t.program_sha, r, 32); t.program_size = sz; }
             else if (ct == 3 && !t.control[0]) { hexid(t.control, r + 0x20); memcpy(t.control_sha, r, 32); t.control_size = sz; }
             else if (ct == 2 && !t.data[0]) { hexid(t.data, r + 0x20); memcpy(t.data_sha, r, 32); t.data_size = sz; }
+            else if (ct == 4 && t.kind != 2) {   // PEANUTS: HtmlDocument content, its own document of this program/package
+                NxHtmlDoc *nh = realloc(t.html, sizeof *nh * (size_t)(t.nhtml + 1));
+                if (!nh) { nx_err("out of memory"); bad = 1; break; }
+                t.html = nh; NxHtmlDoc *d = &t.html[t.nhtml++]; memset(d, 0, sizeof *d);
+                hexid(d->id, r + 0x20); memcpy(d->sha, r, 32); d->size = sz; d->id_off = r[0x37]; d->doc = 0;
+            }
         }
         free(b); nx_node_free(root); nx_nca_close(&m);
-        if (t.kind < 0) continue;   // system/delta metas are not titles of the library
+        if (bad) { free(t.html); goto fail; }
+        if (t.kind < 0) { free(t.html); continue; }   // system/delta metas are not titles of the library
+        // Documents numbered 1..N in id-offset order (stable: equal id offsets keep the CNMT's order): html1, html2, ...
+        for (int a = 1; a < t.nhtml; a++) { NxHtmlDoc d = t.html[a]; int z = a - 1; while (z >= 0 && t.html[z].id_off > d.id_off) { t.html[z + 1] = t.html[z]; z--; } t.html[z + 1] = d; }
+        for (int a = 0; a < t.nhtml; a++) t.html[a].doc = (uint16_t)(a + 1);
         { NxNca ctl; if (!nx_title_control(&t, &ctl)) { nacp_strings(&ctl, t.name, t.publisher); nx_nca_close(&ctl); } }
-        NxTitle *nt = realloc(ts, sizeof *nt * (size_t)(n + 1)); if (!nt) { nx_err("out of memory"); goto fail; } ts = nt; ts[n++] = t;
+        NxTitle *nt = realloc(ts, sizeof *nt * (size_t)(n + 1)); if (!nt) { nx_err("out of memory"); free(t.html); goto fail; } ts = nt; ts[n++] = t;
     }
     if (!n) { nx_err("%s: no title metadata (.cnmt.nca) found", c->path); goto fail; }
     *out = ts; *count = n; return 0;
 fail:
-    free(ts); return -1;
+    nx_titles_free(ts, n); return -1;
 }
