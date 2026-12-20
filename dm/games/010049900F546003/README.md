@@ -205,9 +205,33 @@ input and `Pack.embeddedShaders` accept it). Runs on the Thor with the gate:
   as NULL and the loader dereferenced it (`libvulkan.so+0x1f11c`); the adapter now answers that name with
   the host's global entry (`vka_a32.c`, h_vkGetInstanceProcAddr), as the KHR aliases of core instance
   functions already went to their core token.
-- The guest then stops at `main+0x67f6c4 lr` with `r1 = 0xf0e5dc94` (a 64-bit pointer cut to 32 bits, no
-  Thumb bit): a 32-bit module holds SDK function pointers in 32-bit words (`sdk+0x106a10`), so a 64-bit
-  host address cannot be stored there. The guest-surface contract (#2818's INHERIT transform) is already
-  answered for this path (`vka_guest.c`, the VI capabilities), so the next host work is how an AArch32
-  guest addresses called API entries: a table inside the 4 GiB guest window (as `arm32_hle_register`
-  does with `ARM32_HLE_BASE`) or a thunk the guest can call, not the host pointer itself.
+## Android bring-up (AArch32): booted
+
+**Status: boots and is playable on the Thor** (Turnip). `nnMain` reaches Hagi's engine init, creates the
+Vulkan instance, device, surface and swapchain through the AArch32 guest-Vulkan adapter, submits, and
+presents; the title reaches play.
+
+`main` is 32-bit: its NPDM flags word (offset `0xC`) is `0x2c0004`, bit 0 clear. Sunshine
+(`010049900F546002`) in the same cartridge is AArch64 (`0x2c0017`, bit 0 set) and its profile therefore uses
+the ordinary 64-bit path. Galaxy's PowerPC game code is statified into `main`, so the whole game runs through
+the AOT translator (`dm/tools/arm32_xlate.c`, `scripts/pack_android32.py`); the pack's `.tr.bin`/`.tr.idx` are
+built at pack time, so a translator change reaches the device only after the pack is regenerated and pushed.
+
+The blockers, in the order they were found (each one is a general AArch32 mechanism, not a Galaxy rule):
+
+| Fault site | Cause | Fix |
+|---|---|---|
+| `main+0x67f6c4` (`blx r1` = `0xf0e5dc94`) | the adapter answered `vka32` calls with raw host pointers; a 32-bit word cannot hold one | `vka_a32.c` answers `vkEnumerateInstanceVersion` with a handler and hands the guest tokens |
+| `main+0x523554` | `vst4.32 {dN[0]..}, [r1]!` (single lane from four registers) untranslated | `arm32_xlate.c` single-lane structure store |
+| `main+0x5238bc` … `0x5238c4` | `vaddl` / `vabdl` (and the rest of the long add/sub family) untranslated | `arm32_xlate.c` long add/sub family |
+| `main+0x5238cc`, `0x523684` | `vabd` (same length) and `vhadd`/`vrhadd`/`vhsub` untranslated | `arm32_xlate.c` |
+| `main+0x5e4924` | `aese.8 q1,q13` / `aesmc.8 q1,q1`: an ARMv8-A AES round (Hagi decrypts Wii content), which Capstone also refuses in ARM mode | `arm32_xlate.c` AESE/AESD/AESMC/AESIMC |
+
+The A32 host adapters needed nothing for Galaxy: every SVC number its logs show has an explicit A32 case.
+
+Module list: `main subsdk0 sdk`. `subsdk1`-`subsdk4` are GLSLC, `nn::pcm` and NVIDIA's OpenGL and Vulkan
+drivers, which the host supplies; with `subsdk4` loaded its `vk_icdGetInstanceProcAddr` became a failing stub
+in the adapter. Measured: dropping it removed those stub lines but did not by itself produce a frame.
+
+`arm32_xlate --probe <guest offset>` (host slot `dm.probe`) logs the registers at one guest instruction and
+still executes it; it is for sites a direct branch reaches, where an observation gate cannot be placed.

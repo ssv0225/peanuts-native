@@ -21,7 +21,12 @@ package	v393216
 shader_versions	v393216
 
 # ---- Files ----
-modules	main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 sdk
+# main, subsdk0 (NintendoSDK_movie) and sdk. subsdk1-4 are GLSLC, nn::pcm, NVIDIA's OpenGL driver and NVIDIA's Vulkan driver,
+# which the host supplies itself. Measured here with all seven loaded: subsdk4 mapped as a guest module and the AArch32 adapter
+# logged vk_icdGetInstanceProcAddr from it as "unsupported Vulkan procedure (installed failing stub)", so main's ICD entry
+# went to a stub while the game still created its instance, device and swapchain through the host's guest Vulkan layer. The
+# three-module list drops that competing driver; whether it changes the frame path is what the next run measures.
+modules	main subsdk0 sdk
 romfs_marker	hagi.config
 zip_store	.szs:.bfsar:.bfstm:.gcm:.nro:.nrr:.mp4:.png:.metallib
 
