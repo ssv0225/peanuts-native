@@ -848,6 +848,15 @@ static uint32_t lookup_gipa(uint32_t inst_tok, const char *name) {
     ab_u32(&b, n);
     return call_tok(tok, &b);
 }
+static uint32_t lookup_global(const char *name) {
+    uint32_t tok = vka_a32_import_token("vkGetInstanceProcAddr");
+    assert(tok);
+    uint32_t n = gstr(name);
+    ab_t b = {0};
+    ab_u32(&b, 0);
+    ab_u32(&b, n);
+    return call_tok(tok, &b);
+}
 static uint32_t lookup_gdpa(uint32_t dev_tok, const char *name) {
     uint32_t tok = vka_a32_import_token("vkGetDeviceProcAddr");
     assert(tok);
@@ -1768,10 +1777,20 @@ int main(void) {
     assert(unmap_hook_calls == hook_calls_before_destroy + 1);
     assert(last_unmap_hook_guest32 == 0x0B0B0000u);
 
+    // The Android loader asks at global scope for vkEnumerateInstanceVersion and calls the result with a 32-bit
+    // `uint32_t *pApiVersion`. That name must answer a token the A32 dispatcher handles, never the host's address (which the
+    // guest would store in a 32-bit register and blx): the call writes the guest word and returns VK_SUCCESS.
+    uint32_t t_ver = lookup_global("vkEnumerateInstanceVersion");
+    assert(t_ver);
+    assert(t_ver != (uint32_t)(uintptr_t)mock_enumerate_instance_version);
+    uint32_t api_addr = galloc(4);
+    b = (ab_t){0};
+    ab_u32(&b, api_addr);
+    assert(call_tok(t_ver, &b) == VK_SUCCESS);
+    assert(*(uint32_t *)ghost(api_addr) == VK_API_VERSION_1_1);
+
     // A promoted KHR spelling of a core instance function goes to the core token (vka_a32.c h_vkGetInstanceProcAddr), and an
-    // unknown name stays NULL (vkEnumerateInstanceVersion's global pass-through needs a real loader, so the device run covers it).
-    // The mock cannot answer the global address lookup (the real host returns the loader's function), so here the check is that a
-    // promoted KHR spelling resolves to the same token as its core instance name and an unknown name to NULL.
+    // unknown name stays NULL.
     uint32_t t_alias = lookup_gipa(inst_tok, "vkGetPhysicalDeviceMemoryPropertiesKHR");
     assert(t_alias == lookup_gipa(inst_tok, "vkGetPhysicalDeviceMemoryProperties"));
     assert(lookup_gipa(inst_tok, "vkNotAProcedure") == 0);

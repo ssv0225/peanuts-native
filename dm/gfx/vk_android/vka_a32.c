@@ -1870,13 +1870,6 @@ static int h_vkGetInstanceProcAddr(vka_a32_call *C, vka_a32_proc *P) {
     const char *canon = NULL;
     vka_a32_proc *proc = proc_find(name, &canon);
     if (!proc) {
-        // The Android loader asks its 32-bit instance for vkEnumerateInstanceVersion while creating the instance (its trampoline
-        // dereferences NULL otherwise): the host's own global entry is returned as the callable address, as VK_KHR_get_physical_device_properties2's
-        // aliases are (on Android the guest and host share AAPCS, so a driver entry runs from guest code as it is).
-        if (!inst_host && !strcmp(name, "vkEnumerateInstanceVersion") && C->S->host.get_proc) {
-            void *fn = C->S->host.get_proc(C->S->host.user, VKA_A32_SCOPE_GLOBAL, NULL, name);
-            if (fn) { ret_u32(C, (uint32_t)(uintptr_t)fn); return 1; }
-        }
         int alias = inst_host ? vkGetInstanceProcAddr_alias(C->S, inst_host, name) : 0;
         if (alias) { ret_u32(C, (uint32_t)alias); return 1; }
         // Unknown name: honest NULL without [RED] (games probe optional extensions).
@@ -1963,6 +1956,24 @@ static int h_vkGetDeviceProcAddr(vka_a32_call *C, vka_a32_proc *P) {
     uint32_t tok = token_ensure(C->S, proc, name);
     if (!tok) a32_log(C->S, 1, "vka_a32: vkGetDeviceProcAddr(%s): token allocation failed", name);
     ret_u32(C, tok);
+    return 1;
+}
+
+// vkEnumerateInstanceVersion is asked for through vkGetInstanceProcAddr at global scope and called with a 32-bit
+// `uint32_t *pApiVersion`. The host's entry writes that word, so it needs a handler of its own; handing the guest the
+// host's address would put a 64-bit pointer in a 32-bit register, which is what the guest stores and calls.
+static int h_vkEnumerateInstanceVersion(vka_a32_call *C, vka_a32_proc *P) {
+    vka_a32_args a = { C->g, 0 };
+    uint32_t out32 = args_u32(&a);
+    PFN_vkEnumerateInstanceVersion fn = (PFN_vkEnumerateInstanceVersion)proc_host(C, P);
+    if (!out32 || !gptr(out32)) return fail_result(C, VK_ERROR_INITIALIZATION_FAILED);
+    uint32_t api = 0;
+    if (fn) {
+        VkResult r = fn(&api);
+        if (r != VK_SUCCESS) return fail_result(C, r);
+    }
+    gwrite_u32(out32, api ? api : VK_MAKE_VERSION(1, 0, 0));
+    ret_result(C, VK_SUCCESS);
     return 1;
 }
 
@@ -3688,6 +3699,7 @@ static vka_a32_proc g_procs[] = {
     // dynamic lookup / adapter-owned
     { "vkGetInstanceProcAddr", G, h_vkGetInstanceProcAddr },
     { "vkGetDeviceProcAddr", G, h_vkGetDeviceProcAddr },
+    { "vkEnumerateInstanceVersion", G, h_vkEnumerateInstanceVersion },
     // instance / physical device
     { "vkCreateInstance", G, h_vkCreateInstance },
     { "vkDestroyInstance", I, h_vkDestroyInstance },
